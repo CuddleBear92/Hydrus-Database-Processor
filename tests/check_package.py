@@ -1,4 +1,5 @@
 """Smoke test the actual packaged entry point, including bundled recovery shell."""
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -12,7 +13,7 @@ from test_processor import fixture
 with tempfile.TemporaryDirectory() as tmp:
     source = Path(tmp)/"test database"
     fixture(source)
-    with sqlite3.connect(source/"client.master.db") as db:
+    with contextlib.closing(sqlite3.connect(source/"client.master.db")) as db, db:
         db.execute("CREATE INDEX test_corrupt ON hashes(hash)")
         page = db.execute("SELECT rootpage FROM sqlite_schema WHERE name='test_corrupt'").fetchone()[0]
         size = db.execute("PRAGMA page_size").fetchone()[0]

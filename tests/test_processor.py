@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import http.server
+import contextlib
 import json
 import shutil
 import sqlite3
@@ -13,7 +14,7 @@ from pathlib import Path
 import processor as p
 
 def create_db(path, sql):
-    with sqlite3.connect(path) as db: db.executescript(sql)
+    with contextlib.closing(sqlite3.connect(path)) as db, db: db.executescript(sql)
 
 def fixture(root):
     root.mkdir()
@@ -118,7 +119,7 @@ class RecoveryTests(unittest.TestCase):
     def test_real_sqlite_salvage_corrupted_index(self):
         tool=p.sqlite_tool()
         dbpath=self.source/p.DBS[1]
-        with sqlite3.connect(dbpath) as db:
+        with contextlib.closing(sqlite3.connect(dbpath)) as db, db:
             db.execute("CREATE INDEX hash_extra ON hashes(hash)")
             page=db.execute("SELECT rootpage FROM sqlite_schema WHERE name='hash_extra'").fetchone()[0]
             page_size=db.execute("PRAGMA page_size").fetchone()[0]
@@ -127,13 +128,13 @@ class RecoveryTests(unittest.TestCase):
         before=digests(self.source)
         r=p.recover(self.source,self.root/"salvaged",offline_confirmed=True,tool=tool)
         self.assertEqual(r["files"][p.DBS[1]]["method"],"sqlite_recover")
-        self.assertEqual(r["files"][p.DBS[1]]["status"],"sqlite_ok")
+        self.assertEqual(r["files"][p.DBS[1]]["status"],"sqlite_ok",r["files"][p.DBS[1]])
         self.assertEqual(r["data_exports"]["sha256"]["rows"],1)
         self.assertEqual(before,digests(self.source))
         self.assertFalse(r["candidate_ready_for_hydrus"])
 
     def test_reference_check_detects_orphan(self):
-        with sqlite3.connect(self.source/p.DBS[2]) as db: db.execute("INSERT INTO current_mappings_10 VALUES(1,99)")
+        with contextlib.closing(sqlite3.connect(self.source/p.DBS[2])) as db, db: db.execute("INSERT INTO current_mappings_10 VALUES(1,99)")
         result=p.validate_references(self.source)
         self.assertEqual(result["status"],"issues")
         self.assertEqual(result["checks"]["current_mappings_10:missing_hash_or_tag"],1)
@@ -145,7 +146,7 @@ class RecoveryTests(unittest.TestCase):
             nonlocal changed
             if msg.startswith("Copying") and not changed:
                 changed=True
-                with sqlite3.connect(self.source/p.DBS[2]) as db: db.execute("INSERT INTO current_mappings_10 VALUES(1,2)")
+                with contextlib.closing(sqlite3.connect(self.source/p.DBS[2])) as db, db: db.execute("INSERT INTO current_mappings_10 VALUES(1,2)")
         output=self.root/"changed"
         with self.assertRaises(ValueError): p.recover(self.source,output,offline_confirmed=True,progress=progress)
         self.assertEqual(list((output/"candidate").iterdir()),[])

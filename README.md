@@ -6,7 +6,7 @@ Experimental standalone utility for diagnosing and recovering a Hydrus Network l
 
 ## Downloads
 
-Preview Windows and Linux x64 portable ZIPs are built by [GitHub Actions](https://github.com/CuddleBear92/Hydrus-Database-Processor/actions) and published as [prereleases](https://github.com/CuddleBear92/Hydrus-Database-Processor/releases). Extract the entire ZIP and run **HydrusDatabaseProcessor** (Windows: `HydrusDatabaseProcessor.exe`). The bundled SQLite shell (under the program's internal tools directory) and other dependencies must stay alongside the program. Linux users may need to mark the extracted binary and bundled SQLite shell executable. No installer, internet access, or running Hydrus instance is required for offline recovery.
+Preview Windows and Linux x64 portable ZIPs are built by [GitHub Actions](https://github.com/CuddleBear92/Hydrus-Database-Processor/actions) and published as [prereleases](https://github.com/CuddleBear92/Hydrus-Database-Processor/releases). Extract the entire ZIP and run **HydrusDatabaseProcessor** (Windows: `HydrusDatabaseProcessor.exe`). The bundled SQLite shell (under the program's internal tools directory) and other dependencies must stay alongside the program. Linux preview requires Ubuntu 24.04 or a compatible recent x64 distribution (glibc 2.39 or newer); users may need to mark the extracted binary and bundled SQLite shell executable. No installer, internet access, or running Hydrus instance is required for offline recovery.
 
 ## Choose the appropriate route
 
