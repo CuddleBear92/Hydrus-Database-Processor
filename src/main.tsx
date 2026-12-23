@@ -12,6 +12,7 @@ type Progress = {message:string;bytesDone?:number;bytesTotal?:number;pagesDone?:
 type LogEntry = Progress & {time:number; id:number};
 type LiveStep = {message:string;status:string;since:number;lastActivity?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number};
 function elapsed(ms:number){const seconds=Math.max(0,Math.floor(ms/1000));return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,"0")).join(":");}
+type Update = {number:number;notes:string;asset:string;size:number;digest:string};
 type Mode = "offline" | "api";
 const labels:Record<string,string> = {
   ok:"SQLite check passed", sqlite_ok:"SQLite check passed", missing:"Missing required file", missing_rebuildable:"Missing rebuildable cache", deferred_rebuildable:"Rebuildable · skipped",
@@ -69,6 +70,20 @@ function App(){
  const [port,setPort]=useState("45869"),[key,setKey]=useState(""),[report,setReport]=useState<Report|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(""),[progress,setProgress]=useState<Progress>({message:"Ready"}),[confirm,setConfirm]=useState(false);
  const [status,setStatus]=useState("");
  const [workers,setWorkers]=useState(2);
+ const [version,setVersion]=useState(0),[update,setUpdate]=useState<Update|null>(null),[checkingUpdate,setCheckingUpdate]=useState(false),[installing,setInstalling]=useState(false),[showUpdates,setShowUpdates]=useState(false),[updateMessage,setUpdateMessage]=useState(""),[installedNotes,setInstalledNotes]=useState("");
+ async function checkUpdate(manual=false){
+  setCheckingUpdate(true);setUpdateMessage("");
+  try{const result=await invoke<{available:Update|null;installed_notes:string}>("check_update");setUpdate(result.available);setInstalledNotes(result.installed_notes);if(manual&&!result.available)setUpdateMessage("You have the latest available preview.");}
+  catch(e){if(manual)setUpdateMessage(String(e));}
+  finally{setCheckingUpdate(false);}
+ }
+ async function applyUpdate(){
+  if(!update||busy||installing)return;
+  setInstalling(true);setUpdateMessage("Downloading and verifying update…");
+  try{await invoke("install_update",{number:update.number});}
+  catch(e){setUpdateMessage(String(e));setInstalling(false);}
+ }
+
  const [steps,setSteps]=useState<Record<string,LiveStep>>({}),[log,setLog]=useState<LogEntry[]>([]);
  const [started,setStarted]=useState<number|null>(null),[now,setNow]=useState(Date.now());
  const seq=useRef(0),logBox=useRef<HTMLDivElement>(null),followLog=useRef(true);
@@ -91,8 +106,10 @@ function App(){
  }
  useEffect(()=>{
   invoke("gui_ready").catch(()=>{});
+  invoke<number>("preview_version").then(setVersion).catch(()=>{});
+  void checkUpdate();
   let disposed=false;const unsubs: (()=>void)[]=[];
-  for(const p of [listen<Progress>("recovery-progress",e=>record(e.payload)),listen("recovery-close-pending",()=>record({message:"Stopping safely… close again when finished."}))])p.then(u=>disposed?u():unsubs.push(u)).catch(()=>{});
+  for(const p of [listen<Progress>("recovery-progress",e=>record(e.payload)),listen("recovery-close-pending",()=>record({message:"Operation still active. Close again when finished."}))])p.then(u=>disposed?u():unsubs.push(u)).catch(()=>{});
   return()=>{disposed=true;unsubs.forEach(u=>u());};
  },[]);
  useEffect(()=>{if(!busy)return;const id=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(id)},[busy]);
@@ -107,6 +124,7 @@ function App(){
   }catch(e){setError(String(e))}
  }
  async function run(command:string,params:Record<string,unknown>){
+  if(installing)return;
   setBusy(true);setError("");setStatus("");setReport(null);setSteps({});setLog([]);followLog.current=true;
   const start=Date.now();setStarted(start);setNow(start);record({message:"Preparing…"});setConfirm(false);
   try{const r=await invoke<Report>(command,params);setReport(r);record({message:"Complete · Review results"});}
@@ -118,7 +136,7 @@ function App(){
   try{const path=await save({title:"Save a new JSON report",defaultPath:"hydrus-report.json",filters:[{name:"JSON",extensions:["json"]}]});if(path){await invoke("save_report",{path,report});setStatus("Report saved.");}}
   catch(e){setError(String(e))}
  }
- const canOffline=source.trim()!==""&&offline&&!busy;
+ const canOffline=source.trim()!==""&&offline&&!busy&&!installing;
  const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers}});
  const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports}});
  const checkApi=()=>{const k=key;setKey("");void run("api_inspect",{port:Number(port),key:k});};
@@ -126,11 +144,21 @@ function App(){
  return <div className="shell">
   <aside><div className="brand"><div className="brand-icon">◈</div><div><b>Hydrus</b><span>DATABASE PROCESSOR</span></div></div>
    <div className="nav-label">RECOVERY TOOLS</div>
-   <button className={"nav "+(mode==="offline"?"active":"")} onClick={()=>{setMode("offline");setReport(null);setError("")}} disabled={busy}>Offline database</button>
-   <button className={"nav "+(mode==="api"?"active":"")} onClick={()=>{setMode("api");setReport(null);setError("")}} disabled={busy}>Live Client API</button>
-   <div className="nav-bottom"><span className="badge warn">Preview 0.2</span><small>Rust / Tauri · Local only</small></div>
+   <button className={"nav "+(mode==="offline"?"active":"")} onClick={()=>{setMode("offline");setReport(null);setError("")}} disabled={busy||installing}>Offline database</button>
+   <button className={"nav "+(mode==="api"?"active":"")} onClick={()=>{setMode("api");setReport(null);setError("")}} disabled={busy||installing}>Live Client API</button>
+   <div className="nav-bottom"><button className="btn" onClick={()=>setShowUpdates(true)}>{update?"↑ Preview "+update.number+" available":version?"Preview "+version:"Development build"}</button><small>Rust / Tauri · Portable</small></div>
   </aside>
   <main>
+   {showUpdates&&<div className="overlay" role="dialog" aria-label="Updates"><section className="card dialog stack">
+    <div className="row spread"><h2>Updates &amp; changelog</h2><button className="btn" disabled={installing} onClick={()=>setShowUpdates(false)}>Close</button></div>
+    <p>Installed: {version?"Preview "+version:"Development build"}</p>
+    {update&&<><h3>Preview {update.number} · {bytes(update.size)}</h3><pre className="release-notes">{update.notes||"No release notes published."}</pre></>}
+    {installedNotes&&<details><summary>Installed preview changelog</summary><pre className="release-notes">{installedNotes}</pre></details>}
+    {update&&busy&&<p className="warn">Finish or cancel the database operation before updating.</p>}
+    {update&&report&&!busy&&<p className="warn">Save any report you want to keep before restarting.</p>}
+    {updateMessage&&<p role="status">{updateMessage}</p>}
+    <div className="row"><button className="btn" disabled={checkingUpdate||installing} onClick={()=>checkUpdate(true)}>{checkingUpdate?"Checking…":"Check for updates"}</button>{update&&<button className="btn primary" disabled={busy||installing||checkingUpdate} onClick={applyUpdate}>{installing?"Updating…":"Update and restart"}</button>}</div>
+   </section></div>}
    <header><div><h1>{mode==="offline"?"Database recovery":"Live Client API"}</h1><p className="muted">{mode==="offline"?"Inspect an offline database, then recover to a separate copy.":"Inspect a working Hydrus client through authenticated read-only requests."}</p></div><span className="badge ok">Source protected</span></header>
    {(busy||log.length>0)&&<section className="card stack"><div className="row spread"><div className="row"><h2>Progress</h2>{started!==null&&<span className="badge neutral">{elapsed(now-started)}</span>}</div>{busy?<button className="btn" onClick={()=>{record({message:"Stopping safely…"});invoke("cancel").catch(e=>setError(String(e)));}}>Cancel safely</button>:report?<button className="btn" onClick={saveReport}>Save report…</button>:null}</div>
    <div role="status" aria-live="polite" className="row"><span className={busy?"dot running":"dot"}/>{progress.message}</div>
@@ -146,21 +174,21 @@ function App(){
    {error&&<div role="alert" className="err">{error}</div>}{status&&<p className="ok">{status}</p>}</section>}
    {mode==="offline"?<>
     <section className="card stack"><div className="row spread"><h2>1. Inspect the database</h2><span className="badge ok">Read-only</span></div>
-     <label>Source database directory</label><div className="row"><input value={source} onChange={e=>{setSource(e.target.value);setReport(null);setOffline(false)}} placeholder="Select the folder containing client.db" disabled={busy}/><button className="btn" onClick={()=>browse("source")} disabled={busy}>Browse…</button></div>
-     <label className="check"><input type="checkbox" checked={offline} onChange={e=>setOffline(e.target.checked)} disabled={busy}/> Hydrus is completely shut down for this database set.</label>
-     <label className="check"><input type="checkbox" checked={full} onChange={e=>setFull(e.target.checked)} disabled={busy}/> Full integrity check (slower on large databases)</label>
-     <div className="row"><label htmlFor="workers">Concurrent database checks</label><select id="workers" value={workers} onChange={e=>setWorkers(Number(e.target.value))} disabled={busy}><option value={1}>1 · HDD / low load</option><option value={2}>2 · Balanced SSD</option><option value={3}>3 · Fast SSD</option></select></div><p className="muted small">Runs independent files concurrently; a single SQLite integrity check is not split across cores. Three checks can be slower on a busy disk.</p>
+     <label>Source database directory</label><div className="row"><input value={source} onChange={e=>{setSource(e.target.value);setReport(null);setOffline(false)}} placeholder="Select the folder containing client.db" disabled={busy||installing}/><button className="btn" onClick={()=>browse("source")} disabled={busy||installing}>Browse…</button></div>
+     <label className="check"><input type="checkbox" checked={offline} onChange={e=>setOffline(e.target.checked)} disabled={busy||installing}/> Hydrus is completely shut down for this database set.</label>
+     <label className="check"><input type="checkbox" checked={full} onChange={e=>setFull(e.target.checked)} disabled={busy||installing}/> Full integrity check (slower on large databases)</label>
+     <div className="row"><label htmlFor="workers">Concurrent database checks</label><select id="workers" value={workers} onChange={e=>setWorkers(Number(e.target.value))} disabled={busy||installing}><option value={1}>1 · HDD / low load</option><option value={2}>2 · Balanced SSD</option><option value={3}>3 · Fast SSD</option></select></div><p className="muted small">Runs independent files concurrently; a single SQLite integrity check is not split across cores. Three checks can be slower on a busy disk.</p>
      <div><button className="btn primary" disabled={!canOffline} onClick={inspect}>Inspect read-only</button></div>
      <p className="muted small">No source writes, upgrades, cache rebuilding or media movement. Files with journals or WAL need a separate staged check.</p>
     </section>
     <section className="card stack"><div className="row spread"><h2>2. Recover to a new directory</h2><span className="badge warn">Separate copy only</span></div>
-     <label>New recovery directory</label><div className="row"><input value={output} onChange={e=>setOutput(e.target.value)} placeholder="A new folder on a healthy drive" disabled={busy}/><button className="btn" onClick={()=>browse("output")} disabled={busy}>Browse parent…</button></div>
+     <label>New recovery directory</label><div className="row"><input value={output} onChange={e=>setOutput(e.target.value)} placeholder="A new folder on a healthy drive" disabled={busy||installing}/><button className="btn" onClick={()=>browse("output")} disabled={busy||installing}>Browse parent…</button></div>
      {estimated!=null&&<p className="small muted">Minimum rough core estimate: {bytes(estimated)} plus sidecars and optional exports. The engine checks actual free space before copying.</p>}
-     <label className="check"><input type="checkbox" checked={exports} onChange={e=>setExports(e.target.checked)} disabled={busy}/> Export readable SHA-256 hashes, local tags and saved sessions.</label>
+     <label className="check"><input type="checkbox" checked={exports} onChange={e=>setExports(e.target.checked)} disabled={busy||installing}/> Export readable SHA-256 hashes, local tags and saved sessions.</label>
      <div className="notice">The engine stages core files and sidecars, salvages into a new candidate and leaves rebuildable cache files at the source. The candidate is never automatically restored.</div>
      <div><button className="btn" disabled={!canOffline||!output.trim()} onClick={()=>setConfirm(true)}>Recover to new directory</button></div>
     </section>
-   </>:<section className="card stack"><h2>Connect to local Hydrus</h2><label>Client API port</label><input value={port} onChange={e=>setPort(e.target.value)} disabled={busy}/><label>Client API access key</label><input type="password" value={key} onChange={e=>setKey(e.target.value)} disabled={busy} placeholder="64 hexadecimal characters"/><p className="muted small">Connects only to 127.0.0.1. The key is not saved or included in reports. No downloads, imports or changes are requested.</p><div><button className="btn primary" disabled={busy||!(/^[a-fA-F0-9]{64}$/).test(key)||!Number.isInteger(Number(port))||Number(port)<1||Number(port)>65535} onClick={checkApi}>Inspect running Hydrus</button></div></section>}
+   </>:<section className="card stack"><h2>Connect to local Hydrus</h2><label>Client API port</label><input value={port} onChange={e=>setPort(e.target.value)} disabled={busy||installing}/><label>Client API access key</label><input type="password" value={key} onChange={e=>setKey(e.target.value)} disabled={busy||installing} placeholder="64 hexadecimal characters"/><p className="muted small">Connects only to 127.0.0.1. The key is not saved or included in reports. No downloads, imports or changes are requested.</p><div><button className="btn primary" disabled={busy||!(/^[a-fA-F0-9]{64}$/).test(key)||!Number.isInteger(Number(port))||Number(port)<1||Number(port)>65535} onClick={checkApi}>Inspect running Hydrus</button></div></section>}
 
    {report&&<ReportView report={report}/>}
   </main>

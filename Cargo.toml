@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/recovery", "src-tauri"]
+members = ["crates/recovery", "crates/portable", "src-tauri"]
 default-members = ["crates/recovery"]
 resolver = "2"
 

@@ -34,6 +34,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      HYDRUS_PREVIEW_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -55,7 +56,7 @@ jobs:
       - name: Native recovery safety and parity tests
         shell: bash
         run: |
-          cargo test --locked --release -p hydrus-recovery
+          cargo test --locked --release -p hydrus-recovery -p hydrus-portable
           cargo build --locked --release -p hydrus-recovery --bin hydrus-recovery
           suffix=""
           if [ "${{ runner.os }}" = "Windows" ]; then suffix=".exe"; fi
@@ -70,9 +71,14 @@ jobs:
         run: |
           mkdir -p publish
           if [ "${{ runner.os }}" = "Windows" ]; then
-            mkdir -p portable/HydrusDatabaseProcessor/resources
-            cp target/release/hydrus-database-processor.exe portable/HydrusDatabaseProcessor/
-            cp sqlite3.exe portable/HydrusDatabaseProcessor/resources/
+            cargo build --locked --release -p hydrus-portable --bin hydrus-portable-launcher
+            root="portable/HydrusDatabaseProcessor"
+            version="$root/versions/$HYDRUS_PREVIEW_NUMBER"
+            mkdir -p "$version/resources"
+            cp target/release/hydrus-portable-launcher.exe "$root/hydrus-database-processor.exe"
+            cp target/release/hydrus-database-processor.exe "$version/"
+            cp sqlite3.exe "$version/resources/"
+            printf '%s\n' "$HYDRUS_PREVIEW_NUMBER" > "$root/current-preview.txt"
             python -c "import shutil;shutil.make_archive('publish/HydrusDatabaseProcessor-windows-x64-preview','zip','portable','HydrusDatabaseProcessor')"
           else
             cp target/release/bundle/appimage/*.AppImage publish/HydrusDatabaseProcessor-linux-x64-preview.AppImage
@@ -90,7 +96,7 @@ jobs:
             throw "Portable GUI smoke timed out"
           }
           if ($p.ExitCode -ne 0) { throw "Portable GUI smoke failed: $($p.ExitCode)" }
-          if (-not (Test-Path (Join-Path $app "HydrusDatabaseProcessor-data"))) { throw "Portable WebView profile missing" }
+          if (-not (Get-ChildItem (Join-Path $app "HydrusDatabaseProcessor-data") -Force | Where-Object Name -ne "launcher.lock")) { throw "Portable WebView profile missing" }
       - name: Smoke launch packaged desktop under Xvfb
         if: runner.os == 'Linux'
         shell: bash
@@ -120,6 +126,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -129,4 +138,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="preview-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" artifacts/*/* --target "$GITHUB_SHA" --prerelease --title "Rust + Tauri Preview ${GITHUB_RUN_NUMBER}" --notes "Portable-only experimental copy-first diagnostic/recovery build using the shared Rust engine. Use only an offline copy. No automatic live restore, cache regeneration or backup merge. See issue #2."
+          previous="$(git tag --merged "$GITHUB_SHA" --list 'preview-*' --sort=-version:refname | grep -v "^$tag$" | sed -n '1p')"
+          {
+            printf '## Changes\n\n'
+            if [ -n "$previous" ]; then
+              git log --no-merges --format='- %s' "$previous..$GITHUB_SHA"
+            else
+              git log --no-merges --format='- %s' -5 "$GITHUB_SHA"
+            fi
+            printf '\nPortable-only experimental copy-first diagnostic/recovery build. Use only an offline copy. No automatic live restore, cache regeneration or backup merge.\n'
+          } > notes.md
+          gh release create "$tag" artifacts/*/* --target "$GITHUB_SHA" --prerelease --title "Rust + Tauri Preview ${GITHUB_RUN_NUMBER}" --notes-file notes.md

@@ -9,3 +9,5 @@
 .log-line{display:grid;grid-template-columns:85px 1fr;gap:6px;padding:2px 0;overflow-wrap:anywhere}
 .log-line time{color:var(--muted)}.log-line b{color:var(--muted);font-weight:500}
 .badge.neutral{color:var(--muted)}select{font:inherit;color:inherit;background:var(--bg-3);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
+
+.release-notes{white-space:pre-wrap;max-height:280px;overflow:auto;line-height:1.55}.nav-bottom .btn{white-space:normal;text-align:left}.overlay{z-index:10}
