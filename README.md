@@ -1,3 +1,62 @@
 # Hydrus Database Processor
 
-Experimental, copy-first recovery and diagnostics for Hydrus Network databases. Part of the work tracked in [Argonaut #79](https://github.com/The-Nautilus-Society/Argonaut/issues/79). Never operate on the only copy of a damaged database.
+Experimental standalone utility for diagnosing and recovering a Hydrus Network library, including libraries which cannot start. It is developed alongside [Argonaut #79](https://github.com/The-Nautilus-Society/Argonaut/issues/79), with one headless recovery engine and a standalone desktop UI. Follow the development roadmap in [issue #1](https://github.com/CuddleBear92/Hydrus-Database-Processor/issues/1).
+
+**This is a preview, not a disaster-recovery guarantee.** Do not use a failing drive as a recovery destination, modify your only database copy, or replace your existing library with a generated candidate. A successful SQLite check does not guarantee that data was not lost.
+
+## Downloads
+
+Preview Windows and Linux x64 portable ZIPs are built by [GitHub Actions](https://github.com/CuddleBear92/Hydrus-Database-Processor/actions) and published as [prereleases](https://github.com/CuddleBear92/Hydrus-Database-Processor/releases). Extract the entire ZIP and run **HydrusDatabaseProcessor** (Windows: `HydrusDatabaseProcessor.exe`). The bundled SQLite shell (under the program's internal tools directory) and other dependencies must stay alongside the program. Linux users may need to mark the extracted binary and bundled SQLite shell executable. No installer, internet access, or running Hydrus instance is required for offline recovery.
+
+## Choose the appropriate route
+
+1. **If Hydrus runs:** use the Live Client API tab. Enable Hydrus's local Client API and create an access key with the needed permissions. The preview queries API/version, services, database counts where permitted, currently open page structure, and a small sample of file metadata. Only GET requests to localhost; the key is never logged or saved. Permission errors are shown as unavailable, not as zero. Saved session history and favorite search definitions are not exposed by these API endpoints.
+2. **If Hydrus does not run:** fully close Hydrus, keep your original archive/backup untouched and select its extracted database directory. Inspect reads the SQLite databases without creating journals. Sidecars are listed; files with sidecars need a staged check to include uncheckpointed data. Choose quick or full check.
+3. **Recover:** choose a **new** output folder outside the source, preferably a healthy different drive. The program snapshots the three core database members and their SQLite journal/WAL/SHM sidecars into `staged/` before opening them for recovery. The original four files are not modified. It estimates free space before copying; actual recovery/export size may be higher. It stops if the source changes during the copy.
+4. **Review:** `candidate/` contains backups of readable core files and SQLite salvage attempts for damaged members. `report.json` records which operations passed, failed, or remain unknown. The candidate is always marked as requiring Hydrus validation. Errors and partial candidate files stay separate.
+
+### What matters most?
+
+| Source | Priority | First preview |
+| --- | --- | --- |
+| `client.db` | Library membership, service identity, settings, notes, inbox/archive state and saved searches/sessions | Preserve and salvage intact contents; identify known tables/version and count selected data. |
+| `client.master.db` | SHA-256 and tag definitions (without these, numeric IDs are ambiguous) | Preserve and salvage, export valid SHA-256 values. |
+| `client.mappings.db` | Local tag associations and deletions | Salvage the core file and validate local tag references. Export current **and deleted** local mappings resolved to SHA-256 and tag strings; never automatically import or resurrect them. |
+| `client.caches.db` | Usually derived; useful only as a last surviving source of mappings | Report its presence and leave it untouched. Skip copying and regeneration in this preview. |
+
+No PTR mapping export, cache rebuild, thumbnail rebuild, media relocation, live database writes, schema upgrade or backup merging. Recovering a core file may necessarily retain repository or other data already in that file; we do not separately process or resync it.
+
+### Salvage exports (optional)
+
+- `sha256.csv`: readable valid hash values from the source set.
+- `local-tags.csv`: local tag service, SHA-256, tag string and current/deleted state. Unresolved mappings are counted rather than guessed. IDs are source-local.
+- `saved-searches-and-sessions.jsonl`: raw serialized favorite search manager and session/container/page data (type/version, source-local identity, Base64 payload). This preserves bytes, does **not** recreate sessions in a different database. Some records hold local file/service identifiers; a future importer must remap them. Opaque serialized data may contain private library details, so keep it private.
+- Failed or interrupted exports retain partial data and report that they are incomplete. All recovered data is suspect until validated. Exported text may contain arbitrary tags; treat as data, not spreadsheet formulas.
+
+Read the report, verify references, and attempt Hydrus boot only on a **disposable copy** with appropriate media paths and compatible Hydrus version. Do not let Hydrus upgrade your only recovery copy. If the main definitions or mappings cannot be recovered, later work will investigate extracting from surviving caches and backup mapping comparisons.
+
+## Architecture and local development
+
+`processor.py` holds the actual recovery and read-only Client API operations. `main.py` is a small desktop wrapper and also exposes a JSON CLI. Argonaut can call the same packaged engine as a sidecar and render results in its own UI; no second recovery implementation.
+
+Python 3.12+, Tk for the desktop, and the pinned official SQLite recovery CLI. Build-time only download: `python fetch_sqlite.py` verifies the upstream archive hash and extracts the platform binary.
+
+```sh
+python fetch_sqlite.py
+python -m unittest discover -s tests -v
+python main.py
+python main.py inspect "/path/to/db" --offline-confirmed --full
+python main.py recover "/path/to/db" "/path/to/new-output" --offline-confirmed
+python main.py api --port 45869
+```
+
+All headless actions return JSON on stdout and progress messages on stderr. Pass `--no-export` to recover if you only want the database candidate. API keys are prompted for or supplied via `--key-stdin`, never command-line arguments. No automatic import into Argonaut yet; the integration will use a pinned, tested engine artifact.
+
+## Research baseline
+
+- [Hydrus recovery guidance](https://hydrusnetwork.github.io/hydrus/help_my_db_is_broke.html) and [database merging](https://hydrusnetwork.github.io/hydrus/database_merging.html).
+- [SQLite recovery documentation](https://www.sqlite.org/recovery.html): salvage uses the upstream recovery shell, excludes freelist pages by default, and writes output only to the separate candidate directory.
+- [Hydrus API documentation](https://hydrusnetwork.github.io/hydrus/developer_api.html).
+- [Upstream schema revision](https://github.com/hydrusnetwork/hydrus/tree/a37beccd588b808823b09de0c621ae6ddad3829d): ClientDB, ClientDBMaster, ClientDBMappingsStorage, ClientDBServices, ClientDBFilesPhysicalStorage and ClientDBSerialisable; serialisable type identifiers are in HydrusSerialisable. Type/shape checks are intentionally limited; unknown schemas and versions need further validation. No raw options, cookie or API credential export.
+
+The preview's automated tests use synthetic databases, including an intentionally corrupted SQLite index, missing companion, WAL snapshot, source modification, orphan references, and a local mock API. They prove specific behavior, not universal recovery of real Hydrus versions or disks.

@@ -1,0 +1,73 @@
+name: Preview build
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.py"
+      - ".github/workflows/preview.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+            sqlite: sqlite3.exe
+          - os: ubuntu-22.04
+            platform: linux-x64
+            sqlite: sqlite3
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+      - name: Get SQLite recovery shell
+        run: python fetch_sqlite.py
+      - name: Test offline recovery and API preview
+        run: python -m unittest discover -s tests -v
+      - name: Package desktop + JSON CLI
+        run: |
+          python -m pip install pyinstaller==6.22.3
+          python -m PyInstaller --noconfirm --clean --onedir --name HydrusDatabaseProcessor --add-binary "${{ matrix.sqlite }}:tools" main.py
+      - name: Verify packaged CLI
+        shell: bash
+        run: |
+          suffix=""
+          if [ "${{ runner.os }}" = "Windows" ]; then suffix=".exe"; fi
+          "./dist/HydrusDatabaseProcessor/HydrusDatabaseProcessor${suffix}" --help
+          python tests/check_package.py "./dist/HydrusDatabaseProcessor/HydrusDatabaseProcessor${suffix}"
+      - name: Launch packaged desktop under Xvfb
+        if: runner.os == 'Linux'
+        run: xvfb-run -a ./dist/HydrusDatabaseProcessor/HydrusDatabaseProcessor --gui-smoke
+      - name: Archive preview
+        shell: bash
+        run: python -c "import shutil; shutil.make_archive('HydrusDatabaseProcessor-${{ matrix.platform }}-preview', 'zip', 'dist', 'HydrusDatabaseProcessor')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HydrusDatabaseProcessor-${{ matrix.platform }}-preview
+          path: HydrusDatabaseProcessor-${{ matrix.platform }}-preview.zip
+          if-no-files-found: error
+  publish-preview:
+    needs: package
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish exact commit preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="preview-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" artifacts/*/*.zip --target "$GITHUB_SHA" --prerelease --title "Preview ${GITHUB_RUN_NUMBER}" --notes "Experimental copy-first diagnostic/recovery build. Use only an offline copy. No automatic live restore, cache regeneration or backup merge. See README and issue #1."
