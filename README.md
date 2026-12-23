@@ -14,6 +14,10 @@ Starting with the updater preview, the sidebar version button opens the changelo
 
 On Windows, run the root portable launcher: it starts the selected version and restarts into the newly staged version when the app exits. The previous version remains available if startup fails. Linux AppImage updates keep a previous image beside the new one. Delete the full portable folder after use when you no longer need the utility. Earlier previews without the launcher/updater need one manual ZIP/AppImage download.
 
+## Operation logs
+
+The desktop writes local diagnostic logs under `HydrusDatabaseProcessor-data/logs/`. Use **Open log folder** in the sidebar. The current log and two rotated files are limited to 5 MiB each (15 MiB total). Task phases, terminal statuses, errors, cancellations and periodic activity are written and synced as they occur; copy and backup progress are sampled at five-second intervals. A crash can leave the last task without an END record. Full reports and raw metadata are not logged; API keys are never included. Logs can include error text and technical table/file names, so review them before sharing. The recovery report is still separate.
+
 ## Choose the appropriate route
 
 1. **If Hydrus runs:** use the Live Client API tab. Enable Hydrus's local Client API and create an access key with the needed permissions. The preview queries API/version, services, database counts where permitted, currently open page structure, and a small sample of file metadata. Only GET requests to localhost; the key is never logged or saved. Permission errors are shown as unavailable, not as zero. Saved session history and favorite search definitions are not exposed by these API endpoints.

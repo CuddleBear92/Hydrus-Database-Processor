@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use hydrus_portable::log::OperationLog;
 use hydrus_recovery::{InspectRequest, Job, RecoverRequest, Result as RecoveryResult};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
@@ -9,6 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use tauri::{path::BaseDirectory, Emitter, Manager, State};
 
@@ -16,6 +19,8 @@ use tauri::{path::BaseDirectory, Emitter, Manager, State};
 struct Running(Mutex<Option<Arc<AtomicBool>>>);
 async fn task(
     app: tauri::AppHandle,
+    name: &'static str,
+    detail: String,
     run: impl FnOnce(Job) -> RecoveryResult<Value> + Send + 'static,
 ) -> Result<Value, String> {
     let flag = Arc::new(AtomicBool::new(false));
@@ -27,21 +32,209 @@ async fn task(
         }
         *active = Some(flag.clone());
     }
+    let log = app.state::<OperationLog>().inner().clone();
+    log_event(&app, &log, &format!("START {name}: {detail}"));
     let progress_app = app.clone();
-    let job = Job::new(flag, move |p| {
+    let progress_log = log.clone();
+    let sampled = Mutex::new(HashMap::<String, Instant>::new());
+    let started = Instant::now();
+    let job = Job::new(flag.clone(), move |p| {
+        let mut counts = String::new();
+        let bytes = p.bytes_done.zip(p.bytes_total);
+        let pages = p.pages_done.zip(p.pages_total);
+        let periodic = bytes.or(pages);
+        if let Some((done, total)) = bytes {
+            counts = format!(" | bytes {done}/{total}");
+        }
+        if let Some((done, total)) = pages {
+            counts = format!(" | pages {done}/{total}");
+        }
+        // Copy/backup UI progress is twice per second. Log at most every five seconds,
+        // plus completion, independently for each database/phase.
+        let should_log = periodic
+            .map(|(done, total)| {
+                if done >= total {
+                    return true;
+                }
+                let Ok(mut last) = sampled.lock() else {
+                    return false;
+                };
+                let key = format!(
+                    "{}:{}",
+                    p.database.as_deref().unwrap_or("operation"),
+                    p.message
+                );
+                let now = Instant::now();
+                if last
+                    .get(&key)
+                    .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(5))
+                {
+                    return false;
+                }
+                last.insert(key, now);
+                true
+            })
+            .unwrap_or(true);
+        if should_log {
+            log_event(
+                &progress_app,
+                &progress_log,
+                &format!(
+                    "{} | {} | {} | {}{}",
+                    name,
+                    p.database.as_deref().unwrap_or("-"),
+                    p.status.as_deref().unwrap_or("progress"),
+                    p.message,
+                    counts
+                ),
+            );
+        }
         let _ = progress_app.emit("recovery-progress", p);
     });
     let result = tauri::async_runtime::spawn_blocking(move || run(job)).await;
+    let result = result
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    match &result {
+        Ok(report) => {
+            let status = report
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            log_event(
+                &app,
+                &log,
+                &format!(
+                    "END {name}: {status} | elapsed {}s",
+                    started.elapsed().as_secs()
+                ),
+            );
+            for map in ["members", "files", "data_exports"] {
+                if let Some(items) = report.get(map).and_then(Value::as_object) {
+                    for (key, item) in items {
+                        let status = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let rows = item
+                            .get("rows")
+                            .and_then(Value::as_u64)
+                            .map(|n| format!(" | rows {n}"))
+                            .unwrap_or_default();
+                        log_event(
+                            &app,
+                            &log,
+                            &format!("RESULT {name} | {map}/{key}: {status}{rows}"),
+                        );
+                        if name != "API inspection" {
+                            if let Some(error) = item
+                                .get("error")
+                                .or_else(|| item.get("metadata_error"))
+                                .and_then(Value::as_str)
+                            {
+                                log_event(
+                                    &app,
+                                    &log,
+                                    &format!("WARNING {name} | {map}/{key}: {error}"),
+                                );
+                            }
+                            if let Some(errors) = item.get("integrity").and_then(Value::as_array) {
+                                for error in errors
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|s| *s != "ok")
+                                    .take(50)
+                                {
+                                    log_event(
+                                        &app,
+                                        &log,
+                                        &format!("INTEGRITY {name} | {key}: {error}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(status) = report
+                .get("reference_validation")
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_str)
+            {
+                log_event(
+                    &app,
+                    &log,
+                    &format!("RESULT {name} | reference validation: {status}"),
+                );
+            }
+        }
+        Err(e) => {
+            let kind = if flag.load(Ordering::Relaxed) {
+                "STOPPED"
+            } else {
+                "ERROR"
+            };
+            // API errors never include raw response bodies or credentials in the persistent log.
+            let reason = if name == "API inspection" {
+                "API operation failed"
+            } else {
+                e.as_str()
+            };
+            log_event(
+                &app,
+                &log,
+                &format!(
+                    "{kind} {name} | elapsed {}s | {reason}",
+                    started.elapsed().as_secs()
+                ),
+            );
+        }
+    }
     if let Ok(mut active) = app.state::<Running>().0.lock() {
-        *active = None
+        *active = None;
     }
     result
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+}
+fn log_event(app: &tauri::AppHandle, log: &OperationLog, message: &str) {
+    let had_error = log.error().is_some();
+    if !log.record(message) && !had_error {
+        let _ = app.emit(
+            "operation-log-error",
+            log.error()
+                .unwrap_or_else(|| "Operation log unavailable".into()),
+        );
+    }
+}
+#[tauri::command]
+fn log_status(log: State<'_, OperationLog>) -> Value {
+    serde_json::json!({"folder":log.dir(), "error":log.error()})
+}
+#[tauri::command]
+fn open_log_folder(log: State<'_, OperationLog>) -> Result<(), String> {
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    std::fs::create_dir_all(log.dir()).map_err(|e| e.to_string())?;
+    std::process::Command::new(program)
+        .arg(log.dir())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 #[tauri::command]
 async fn inspect(app: tauri::AppHandle, request: InspectRequest) -> Result<Value, String> {
-    task(app, move |job| hydrus_recovery::inspect(request, &job)).await
+    let detail = format!(
+        "{} integrity check | workers {}",
+        if request.full { "full" } else { "quick" },
+        request.workers
+    );
+    task(app, "Offline inspection", detail, move |job| {
+        hydrus_recovery::inspect(request, &job)
+    })
+    .await
 }
 #[tauri::command]
 async fn recover(app: tauri::AppHandle, request: RecoverRequest) -> Result<Value, String> {
@@ -72,27 +265,36 @@ async fn recover(app: tauri::AppHandle, request: RecoverRequest) -> Result<Value
                 .into(),
         );
     };
-    task(app, move |job| {
+    let detail = format!("export metadata: {}", request.export_metadata);
+    task(app, "Recovery", detail, move |job| {
         hydrus_recovery::recover(request, &tool, &job)
     })
     .await
 }
 #[tauri::command]
 async fn api_inspect(app: tauri::AppHandle, port: u16, key: String) -> Result<Value, String> {
-    task(app, move |job| {
-        hydrus_recovery::api_inventory(port, &key, &job)
-    })
+    task(
+        app,
+        "API inspection",
+        "localhost read-only".into(),
+        move |job| hydrus_recovery::api_inventory(port, &key, &job),
+    )
     .await
 }
 #[tauri::command]
-fn cancel(state: State<'_, Running>) -> Result<(), String> {
+fn cancel(
+    app: tauri::AppHandle,
+    state: State<'_, Running>,
+    log: State<'_, OperationLog>,
+) -> Result<(), String> {
     if let Some(flag) = state
         .0
         .lock()
         .map_err(|_| "Task lock unavailable")?
         .as_ref()
     {
-        flag.store(true, Ordering::Relaxed)
+        flag.store(true, Ordering::Relaxed);
+        log_event(&app, &log, "CANCEL requested");
     }
     Ok(())
 }
@@ -149,6 +351,8 @@ async fn install_update(app: tauri::AppHandle, number: u64) -> Result<(), String
         }
         *active = Some(Arc::new(AtomicBool::new(false)));
     }
+    let log = app.state::<OperationLog>().inner().clone();
+    log_event(&app, &log, &format!("START update to Preview {number}"));
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let update = hydrus_portable::check(preview_number(), update_asset())
             .map_err(|e| e.to_string())?
@@ -185,12 +389,18 @@ async fn install_update(app: tauri::AppHandle, number: u64) -> Result<(), String
     .map_err(|e| e.to_string())
     .and_then(|r| r);
     if result.is_ok() {
+        log_event(&app, &log, "END update: package verified and activated");
         #[cfg(windows)]
         app.exit(0); // launcher notices the changed marker and starts the verified version
         #[cfg(target_os = "linux")]
         app.request_restart();
-    } else if let Ok(mut active) = app.state::<Running>().0.lock() {
-        *active = None;
+    } else {
+        if let Err(e) = &result {
+            log_event(&app, &log, &format!("ERROR update: {e}"));
+        }
+        if let Ok(mut active) = app.state::<Running>().0.lock() {
+            *active = None;
+        }
     }
     result
 }
@@ -220,6 +430,23 @@ fn main() {
             .to_path_buf()
     });
     let data = root.join("HydrusDatabaseProcessor-data");
+    let log = OperationLog::new(data.join("logs"));
+    let panic_log = log.clone();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let where_ = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown location".into());
+        panic_log.panic_record(&format!("PANIC at {where_}"));
+        previous_hook(info);
+    }));
+    log.record(&format!(
+        "START application | Preview {} | {}",
+        preview_number(),
+        std::env::consts::OS
+    ));
+    let exit_log = log.clone();
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows[0].create = false;
     tauri::Builder::default()
@@ -233,6 +460,7 @@ fn main() {
         })
         .plugin(tauri_plugin_dialog::init())
         .manage(Running::default())
+        .manage(log)
         .invoke_handler(tauri::generate_handler![
             inspect,
             recover,
@@ -242,7 +470,9 @@ fn main() {
             gui_ready,
             preview_version,
             check_update,
-            install_update
+            install_update,
+            log_status,
+            open_log_folder
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -250,11 +480,21 @@ fn main() {
                     if let Some(flag) = active.as_ref() {
                         api.prevent_close();
                         flag.store(true, Ordering::Relaxed);
+                        log_event(
+                            window.app_handle(),
+                            &window.state::<OperationLog>(),
+                            "CANCEL requested by window close",
+                        );
                         let _ = window.emit("recovery-close-pending", ());
                     }
                 }
             }
         })
-        .run(context)
+        .build(context)
         .expect("error running Hydrus Database Processor")
+        .run(move |_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                exit_log.record("END application: clean exit");
+            }
+        });
 }

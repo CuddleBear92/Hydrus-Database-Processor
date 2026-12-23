@@ -96,7 +96,8 @@ jobs:
             throw "Portable GUI smoke timed out"
           }
           if ($p.ExitCode -ne 0) { throw "Portable GUI smoke failed: $($p.ExitCode)" }
-          if (-not (Get-ChildItem (Join-Path $app "HydrusDatabaseProcessor-data") -Force | Where-Object Name -ne "launcher.lock")) { throw "Portable WebView profile missing" }
+          if (-not (Get-ChildItem (Join-Path $app "HydrusDatabaseProcessor-data") -Force | Where-Object { $_.Name -ne "launcher.lock" -and $_.Name -ne "logs" })) { throw "Portable WebView profile missing" }
+          if (-not (Select-String -Path (Join-Path $app "HydrusDatabaseProcessor-data/logs/operations.log") -Pattern "START application")) { throw "Persistent startup log missing" }
       - name: Smoke launch packaged desktop under Xvfb
         if: runner.os == 'Linux'
         shell: bash
@@ -104,7 +105,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/Hydrus portable smoke"
           cp publish/*.AppImage "$RUNNER_TEMP/Hydrus portable smoke/"
           timeout 90s xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 "$RUNNER_TEMP/Hydrus portable smoke/HydrusDatabaseProcessor-linux-x64-preview.AppImage" --gui-smoke
-          test -d "$RUNNER_TEMP/Hydrus portable smoke/HydrusDatabaseProcessor-data"
+          data="$RUNNER_TEMP/Hydrus portable smoke/HydrusDatabaseProcessor-data"
+          test -n "$(find "$data" -mindepth 1 -maxdepth 1 ! -name logs -print -quit)"
+          grep -q 'START application' "$data/logs/operations.log"
       - name: Verify packaged recovery CLI artifact
         shell: bash
         run: |
@@ -142,7 +145,8 @@ jobs:
           {
             printf '## Changes\n\n'
             if [ -n "$previous" ]; then
-              git log --no-merges --format='- %s' "$previous..$GITHUB_SHA"
+              changes="$(git log --no-merges --format='- %s' "$previous..$GITHUB_SHA")"
+              printf '%s\n' "${changes:-- Rebuilt verified source; no code changes.}"
             else
               git log --no-merges --format='- %s' -5 "$GITHUB_SHA"
             fi

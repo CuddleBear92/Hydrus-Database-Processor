@@ -353,3 +353,5 @@ mod tests {
         assert_eq!(windows_root(&version.join(APP_EXE)).unwrap(), root.path());
     }
 }
+
+pub mod log;
