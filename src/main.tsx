@@ -144,7 +144,7 @@ function App(){
  const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers}});
  const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports}});
  const checkApi=()=>{const k=key;setKey("");void run("api_inspect",{port:Number(port),key:k});};
- const estimated=report?.mode==="offline-inspection"&&report.members?Object.entries(report.members).filter(([n])=>n!=="client.caches.db").reduce((a,[,v])=>a+(v.bytes??0),0)*3:undefined;
+ const estimated=report?.mode==="offline-inspection"&&report.members?(report.staged_core_bytes??Object.entries(report.members).filter(([n])=>n!=="client.caches.db").reduce((a,[,v])=>a+(v.bytes??0),0))*3:undefined;
  return <div className="shell">
   <aside><div className="brand"><div className="brand-icon">◈</div><div><b>Hydrus</b><span>DATABASE PROCESSOR</span></div></div>
    <div className="nav-label">RECOVERY TOOLS</div>
@@ -188,7 +188,7 @@ function App(){
     </section>
     <section className="card stack"><div className="row spread"><h2>2. Recover to a new directory</h2><span className="badge warn">Separate copy only</span></div>
      <label>New recovery directory</label><div className="row"><input value={output} onChange={e=>setOutput(e.target.value)} placeholder="A new folder on a healthy drive" disabled={busy||installing}/><button className="btn" onClick={()=>browse("output")} disabled={busy||installing}>Browse parent…</button></div>
-     {estimated!=null&&<p className="small muted">Minimum rough core estimate: {bytes(estimated)} plus sidecars and optional exports. The engine checks actual free space before copying.</p>}
+     {estimated!=null&&<p className="small muted">Estimated free space needed: {bytes(estimated)} for core databases and sidecars. Optional exports may need additional space. The engine checks actual free space before copying.</p>}
      <label className="check"><input type="checkbox" checked={exports} onChange={e=>setExports(e.target.checked)} disabled={busy||installing}/> Export readable SHA-256 hashes, local tags and saved sessions.</label>
      <div className="notice">The engine stages core files and sidecars, salvages into a new candidate and leaves rebuildable cache files at the source. The candidate is never automatically restored.</div>
      <div><button className="btn" disabled={!canOffline||!output.trim()} onClick={()=>setConfirm(true)}>Recover to new directory</button></div>

@@ -187,6 +187,23 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Stamp>> {
     }
     Ok(out)
 }
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let mut size = bytes as f64 / 1024.0;
+    let mut i = 0;
+    while size >= 1024.0 && i + 1 < units.len() {
+        size /= 1024.0;
+        i += 1;
+    }
+    format!("{size:.1} {}", units[i])
+}
+fn core_member(name: &str) -> bool {
+    CORE.iter()
+        .any(|c| name == *c || SIDECARS.iter().any(|s| name == format!("{c}{s}")))
+}
 fn root(path: &Path) -> Result<PathBuf> {
     let path = dunce::canonicalize(path)?;
     if !path.is_dir() {
@@ -427,7 +444,12 @@ pub fn inspect(req: InspectRequest, job: &Job) -> Result<Value> {
 fn inspect_set(root: &Path, full: bool, staged: bool, workers: usize, job: &Job) -> Result<Value> {
     job.say("Reading source file inventory");
     let before = inventory(root)?;
-    let mut result = json!({"format":1,"mode":"offline-inspection","check":if full{"integrity_check"}else{"quick_check"},"sqlite_version":rusqlite::version(),"members":{},"source_bytes":before.values().map(|s|s.len).sum::<u64>(),"missing_required":CORE.iter().filter(|n|!before.contains_key(**n)).collect::<Vec<_>>(),"warning":WARNING});
+    let staged_core_bytes: u64 = before
+        .iter()
+        .filter(|(n, _)| core_member(n))
+        .map(|(_, s)| s.len)
+        .sum();
+    let mut result = json!({"staged_core_bytes":staged_core_bytes,"format":1,"mode":"offline-inspection","check":if full{"integrity_check"}else{"quick_check"},"sqlite_version":rusqlite::version(),"members":{},"source_bytes":before.values().map(|s|s.len).sum::<u64>(),"missing_required":CORE.iter().filter(|n|!before.contains_key(**n)).collect::<Vec<_>>(),"warning":WARNING});
     job.say(format!(
         "Found {} core database files; using {workers} concurrent checks.",
         CORE.iter().filter(|n| before.contains_key(**n)).count()
@@ -443,9 +465,9 @@ fn inspect_set(root: &Path, full: bool, staged: bool, workers: usize, job: &Job)
         {
             result["members"][name] = inspect_member(root, &before, full, staged, name, job)?;
         } else {
-            let size = before[name].len as f64 / 1073741824.0;
+            let size = human_size(before[name].len);
             job.for_database(name)
-                .mark("queued", format!("{name}: queued ({size:.2} GiB)"));
+                .mark("queued", format!("{name}: queued ({size})"));
             queued.push(name);
         }
     }
@@ -1025,19 +1047,15 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
         return Err("No recognized Hydrus core database files found.".into());
     }
     let total = before.values().map(|s| s.len).sum::<u64>();
-    let staged_names: Vec<_> = before
-        .keys()
-        .filter(|n| {
-            CORE.iter()
-                .any(|c| n.as_str() == *c || n.starts_with(&format!("{c}-")))
-        })
-        .cloned()
-        .collect();
+    let staged_names: Vec<_> = before.keys().filter(|n| core_member(n)).cloned().collect();
     let core_bytes = staged_names.iter().map(|n| before[n].len).sum::<u64>();
     let required = core_bytes.saturating_mul(3);
     let free = fs2::available_space(&parent)?;
     if free < required {
-        return Err(format!("Need at least {required} free bytes (conservative core estimate; exports may need more); available {free}.").into());
+        return Err(format!(
+            "Not enough free storage. Estimated need: {}; available: {}; short by {}. This is a conservative estimate for core databases and sidecars; optional exports may need more.",
+            human_size(required), human_size(free), human_size(required - free)
+        ).into());
     }
     fs::create_dir(&output)?;
     let stage = output.join("staged");
@@ -1305,4 +1323,18 @@ pub fn api_inventory(port: u16, key: &str, job: &Job) -> Result<Value> {
         "sample_hashes":hashes.len(),"sample_metadata_rows":sample["metadata"].as_array().map(Vec::len).unwrap_or(0),
         "sample_error":search.get("unavailable").or(sample.get("unavailable")),"warning":"Read-only live preview; no full export and no offline recovery while Hydrus is running."}),
     )
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    #[test]
+    fn sizes_choose_readable_binary_units() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KiB");
+        assert_eq!(human_size(1536 * 1024), "1.5 MiB");
+        assert_eq!(human_size(420 * 1024 * 1024 * 1024), "420.0 GiB");
+        assert_eq!(human_size(2 * 1024u64.pow(4)), "2.0 TiB");
+    }
 }
