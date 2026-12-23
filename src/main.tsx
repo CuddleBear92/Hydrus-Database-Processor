@@ -10,7 +10,9 @@ type Report = { mode?: string; status?: string; check?: string; warning?: string
 type PageNode = {name?:string;type?:number;children?:PageNode[]};
 type Progress = {message:string;coverageOnly?:boolean;coverageBytesDone?:number;coverageBytesTotal?:number;tablesDone?:number;tablesTotal?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number;database?:string;status?:string;heartbeat?:boolean};
 type LogEntry = Progress & {time:number; id:number};
-type LiveStep = {message:string;finished?:boolean;coverageBytesDone?:number;coverageBytesTotal?:number;tablesDone?:number;tablesTotal?:number;status:string;since:number;lastActivity?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number};
+type CompletedPhase = {label:string;duration:number};
+type LiveStep = {message:string;phaseLabel:string;completedPhases:CompletedPhase[];finished?:boolean;coverageBytesDone?:number;coverageBytesTotal?:number;tablesDone?:number;tablesTotal?:number;status:string;since:number;lastActivity?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number};
+const activePhase=(status?:string)=>status==="checking"||status==="copying";
 function elapsed(ms:number){const seconds=Math.max(0,Math.floor(ms/1000));return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,"0")).join(":");}
 type Update = {number:number;notes:string;asset:string;size:number;digest:string};
 type Mode = "offline" | "api";
@@ -113,8 +115,14 @@ function App(){
      return previous?{...old,[db]:{...previous,...coverage,lastActivity:time}}:old;
     }
     const stepStatus=p.status??previous?.status??"checking";
-    const changed=previous?.message!==p.message||previous?.status!==stepStatus;
-    return {...old,[db]:{...coverage,finished:previous?.finished||["ok","integrity_errors","unreadable"].includes(stepStatus),message:p.message,status:stepStatus,since:changed?time:(previous?.since??time),lastActivity:previous?.lastActivity,bytesDone:p.bytesDone??undefined,bytesTotal:p.bytesTotal??undefined,pagesDone:p.pagesDone??undefined,pagesTotal:p.pagesTotal??undefined}};
+    // Worker updates and progress messages belong to the same database phase.
+    // Only a status transition finishes that phase; queue time is not work.
+    const changed=previous?.status!==stepStatus;
+    const completedPhases=previous?.completedPhases??[];
+    const completed=changed&&previous&&activePhase(previous.status)
+     ? [...completedPhases,{label:previous.phaseLabel,duration:Math.max(0,time-previous.since)}]
+     : completedPhases;
+    return {...old,[db]:{...coverage,finished:previous?.finished||["ok","integrity_errors","unreadable"].includes(stepStatus),message:p.message,status:stepStatus,phaseLabel:changed?p.message:(previous?.phaseLabel??p.message),completedPhases:completed,since:changed?time:(previous?.since??time),lastActivity:previous?.lastActivity,bytesDone:p.bytesDone??undefined,bytesTotal:p.bytesTotal??undefined,pagesDone:p.pagesDone??undefined,pagesTotal:p.pagesTotal??undefined}};
    });
   }
  }
@@ -187,7 +195,8 @@ function App(){
    {Object.keys(steps).length>0&&<div className="live-steps">{Object.entries(steps).map(([name,s])=>{
     const stepStatus=!busy&&["checking","copying","queued"].includes(s.status)?"stopped":s.status;
     return <div className="live-step" key={name}><div className="row spread"><b>{name}</b><span className={"badge "+tone(stepStatus)}>{statusLabel(stepStatus,operationCheck)}</span></div><small>{s.message}</small>
-    {busy&&s.status==="checking"&&<small>Current step: {elapsed(now-s.since)}{s.lastActivity?" · SQLite activity "+elapsed(now-s.lastActivity)+" ago":""}</small>}
+    {s.completedPhases.map((phase,i)=><small key={i} title={phase.label}>{phase.label} · Took {elapsed(phase.duration)}</small>)}
+    {activePhase(s.status)&&<small>{busy?"Current step: ":"Stopped after: "}{elapsed(now-s.since)}{busy&&s.status==="checking"&&s.lastActivity?" · SQLite activity "+elapsed(now-s.lastActivity)+" ago":""}</small>}
     {operationCheck&&<>
       {s.coverageBytesTotal!=null?<><progress aria-label={`${name} unique page read coverage`} max={s.coverageBytesTotal||1} value={s.coverageBytesDone??0}/><small>Pages read: {bytes(s.coverageBytesDone??0)} / {bytes(s.coverageBytesTotal)} · {percent(s.coverageBytesDone??0,s.coverageBytesTotal)}%</small></>
         : <><progress aria-label={`${name} check status`} max={1} value={stepStatus==="checking"?undefined:s.finished?1:0}/><small>{stepStatus==="checking"?"Waiting for measured coverage…":s.finished?"Check finished · read coverage unavailable":stepStatus==="queued"?"Queued":stepStatus==="deferred_rebuildable"?"Skipped · rebuildable":"Not scanned"}</small></>}
