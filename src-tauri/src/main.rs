@@ -49,6 +49,12 @@ async fn task(
         if let Some((done, total)) = pages {
             counts = format!(" | pages {done}/{total}");
         }
+        if let Some((done, total)) = p.coverage_bytes_done.zip(p.coverage_bytes_total) {
+            counts.push_str(&format!(" | unique bytes read {done}/{total}"));
+        }
+        if let Some((done, total)) = p.tables_done.zip(p.tables_total) {
+            counts.push_str(&format!(" | table checks {done}/{total}"));
+        }
         // Copy/backup UI progress is twice per second. Log at most every five seconds,
         // plus completion, independently for each database/phase.
         let should_log = periodic

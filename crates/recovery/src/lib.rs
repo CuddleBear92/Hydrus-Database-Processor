@@ -1,5 +1,7 @@
 //! Hydrus copy-first recovery engine, independent of Tauri or any UI.
+mod read_coverage;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use read_coverage::{Coverage, TrackingVfs};
 use rusqlite::{params, types::ValueRef, Connection, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -37,6 +39,11 @@ pub struct Progress {
     pub bytes_total: Option<u64>,
     pub pages_done: Option<u64>,
     pub pages_total: Option<u64>,
+    pub coverage_bytes_done: Option<u64>,
+    pub coverage_bytes_total: Option<u64>,
+    pub tables_done: Option<u64>,
+    pub tables_total: Option<u64>,
+    pub coverage_only: bool,
     pub database: Option<String>,
     pub status: Option<String>,
     /// True only when SQLite actually called its progress handler.
@@ -48,6 +55,8 @@ pub struct Job {
     progress: Arc<dyn Fn(Progress) + Send + Sync>,
     database: Option<String>,
     worker: Option<usize>,
+    coverage: Option<Arc<Coverage>>,
+    vfs: Option<String>,
 }
 impl Job {
     pub fn new(
@@ -59,6 +68,8 @@ impl Job {
             progress: Arc::new(progress),
             database: None,
             worker: None,
+            coverage: None,
+            vfs: None,
         }
     }
     pub fn silent() -> Self {
@@ -91,15 +102,58 @@ impl Job {
         let message = self
             .worker
             .map_or_else(|| message.clone(), |n| format!("Worker {n} · {message}"));
+        let coverage = self.coverage.as_ref().map(|c| c.snapshot());
         (self.progress)(Progress {
             message,
             bytes_done: None,
             bytes_total: None,
             pages_done: None,
             pages_total: None,
+            coverage_bytes_done: coverage.map(|p| p.0),
+            coverage_bytes_total: coverage.map(|p| p.1),
+            tables_done: None,
+            tables_total: None,
+            coverage_only: false,
             database: self.database.clone(),
             status: status.map(str::to_owned),
             heartbeat,
+        });
+    }
+    fn coverage_sample(&self, done: u64, total: u64) {
+        (self.progress)(Progress {
+            message: "Unique SQLite pages read".into(),
+            bytes_done: None,
+            bytes_total: None,
+            pages_done: None,
+            pages_total: None,
+            coverage_bytes_done: Some(done),
+            coverage_bytes_total: Some(total),
+            tables_done: None,
+            tables_total: None,
+            coverage_only: true,
+            database: self.database.clone(),
+            status: None,
+            heartbeat: false,
+        });
+    }
+    fn table_progress(&self, message: String, done: usize, total: usize) {
+        let coverage = self.coverage.as_ref().map(|c| c.snapshot());
+        (self.progress)(Progress {
+            message: self
+                .worker
+                .map_or_else(|| message.clone(), |n| format!("Worker {n} · {message}")),
+            bytes_done: None,
+            bytes_total: None,
+            pages_done: None,
+            pages_total: None,
+            coverage_bytes_done: coverage.map(|p| p.0),
+            coverage_bytes_total: coverage.map(|p| p.1),
+            tables_done: Some(done as u64),
+            tables_total: Some(total as u64),
+            coverage_only: false,
+            database: self.database.clone(),
+            status: Some("checking".into()),
+            heartbeat: false,
         });
     }
     fn copy_progress(&self, message: String, done: u64, total: u64) {
@@ -109,6 +163,11 @@ impl Job {
             bytes_total: Some(total),
             pages_done: None,
             pages_total: None,
+            coverage_bytes_done: None,
+            coverage_bytes_total: None,
+            tables_done: None,
+            tables_total: None,
+            coverage_only: false,
             database: self.database.clone(),
             status: None,
             heartbeat: false,
@@ -121,6 +180,11 @@ impl Job {
             bytes_total: None,
             pages_done: Some(done),
             pages_total: Some(total),
+            coverage_bytes_done: None,
+            coverage_bytes_total: None,
+            tables_done: None,
+            tables_total: None,
+            coverage_only: false,
             database: self.database.clone(),
             status: None,
             heartbeat: false,
@@ -241,12 +305,17 @@ fn uri(path: &Path, immutable: bool) -> Result<String> {
     Ok(url.to_string())
 }
 fn reader(path: &Path, job: &Job, immutable: bool) -> Result<Connection> {
-    let mut c = Connection::open_with_flags(
-        uri(path, immutable)?,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let location = uri(path, immutable)?;
+    let mut c = match job.vfs.as_deref().filter(|_| immutable) {
+        Some(vfs) => Connection::open_with_flags_and_vfs(location, flags, vfs)?,
+        None => Connection::open_with_flags(location, flags)?,
+    };
+    if job.vfs.is_some() {
+        c.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0;")?;
+    }
     c.busy_timeout(Duration::from_secs(2))?;
     c.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
     let heartbeat = job.for_database(&path.file_name().unwrap_or_default().to_string_lossy());
@@ -327,7 +396,7 @@ fn parallel_integrity(
     let names: Vec<_> = tables(db, "main")?.into_iter().collect();
     let total = names.len();
     let workers = options.workers.min(total);
-    job.say(format!("Whole-file quick check passed; {total} tables, {workers} parallel workers, {} MiB SQLite page-cache budget.", options.cache_mib));
+    job.table_progress(format!("Whole-file quick check passed; {total} tables, {workers} parallel workers, {} MiB SQLite page-cache budget.", options.cache_mib),0,total);
     let next = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
     let errors = thread::scope(|scope| -> Result<Vec<String>> {
@@ -381,7 +450,11 @@ fn parallel_integrity(
                         }
                     }
                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    worker_job.say(format!("Table checks finished {done}/{total}: {name}"));
+                    worker_job.table_progress(
+                        format!("Table checks finished {done}/{total}: {name}"),
+                        done,
+                        total,
+                    );
                 }
                 Ok(errors)
             }));
@@ -403,6 +476,33 @@ fn parallel_integrity(
         vec!["ok".into()]
     } else {
         errors
+    })
+}
+// Even one long SQLite opcode can read many pages without invoking the VM
+// progress handler. Sample actual native-read coverage on its own timer.
+// Dropping the sender (including during unwinding) stops the scoped thread.
+fn with_coverage_samples<T>(job: &Job, check: impl FnOnce() -> T) -> T {
+    let Some(coverage) = job.coverage.as_ref() else {
+        return check();
+    };
+    thread::scope(|scope| {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            let mut previous = coverage.snapshot();
+            while matches!(
+                wait.recv_timeout(Duration::from_secs(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let current = coverage.snapshot();
+                if current != previous {
+                    job.coverage_sample(current.0, current.1);
+                    previous = current;
+                }
+            }
+        });
+        let result = check();
+        drop(stop);
+        result
     })
 }
 fn ok(checks: &[String]) -> bool {
@@ -746,13 +846,44 @@ fn inspect_member(
                 "Quick integrity"
             }
         ));
-        match reader(&root.join(name), &job, !staged) {
+        let path = root.join(name);
+        let tracker = if staged {
+            None
+        } else {
+            match TrackingVfs::new(&path) {
+                Ok(tracker) => Some(tracker),
+                Err(e) => {
+                    job.say(format!("Read coverage unavailable: {e}"));
+                    None
+                }
+            }
+        };
+        let mut check_job = job.clone();
+        if let Some(tracker) = &tracker {
+            check_job.coverage = Some(tracker.coverage());
+            check_job.vfs = Some(tracker.name().to_owned());
+        }
+        let mut opened = reader(&path, &check_job, !staged);
+        if opened.is_err() && check_job.vfs.is_some() {
+            check_job.coverage = None;
+            check_job.vfs = None;
+            job.say("Read coverage unavailable; using the standard read-only connection.");
+            opened = reader(&path, &job, !staged);
+        }
+        match opened {
             Ok(db) => {
-                let checks = if let Some(options) = parallel {
-                    parallel_integrity(&root.join(name), &db, options, &job)
-                } else {
-                    integrity(&db, full)
-                };
+                if check_job.coverage.is_some() {
+                    check_job.say(
+                        "Reading unique SQLite pages (read coverage, not integrity completion).",
+                    );
+                }
+                let checks = with_coverage_samples(&check_job, || {
+                    if let Some(options) = parallel {
+                        parallel_integrity(&path, &db, options, &check_job)
+                    } else {
+                        integrity(&db, full)
+                    }
+                });
                 match checks {
                     Ok(checks) => {
                         row["status"] = json!(if ok(&checks) {
@@ -768,8 +899,22 @@ fn inspect_member(
                         row["integrity"] = json!([e.to_string()]);
                     }
                 }
+                if let Some(coverage) = &check_job.coverage {
+                    let (done, total) = coverage.snapshot();
+                    row["coverage_bytes_done"] = json!(done);
+                    row["coverage_bytes_total"] = json!(total);
+                    check_job.say("Integrity check finished; read coverage is recorded separately from the check result.");
+                }
+                // Metadata reads use the ordinary native VFS; do not count
+                // them as integrity coverage or impose experimental constraints.
+                let metadata = if check_job.vfs.is_some() {
+                    drop(db);
+                    reader(&path, &job, !staged)
+                } else {
+                    Ok(db)
+                };
                 job.say(format!("Reading metadata and table counts: {name}"));
-                match describe(&db, name, root, &job) {
+                match metadata.and_then(|db| describe(&db, name, root, &job)) {
                     Ok(d) => merge(&mut row, d),
                     Err(e) => {
                         job.check()?;

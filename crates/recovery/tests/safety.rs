@@ -260,6 +260,15 @@ fn parallel_table_workers_check_separate_tables_and_keep_source_bytes() {
     .unwrap();
     assert!(concurrent.load(Ordering::SeqCst));
     assert_eq!(report["check"], "parallel_integrity_check");
+    let coverage = &report["members"]["client.mappings.db"];
+    let bytes = coverage["coverage_bytes_done"]
+        .as_u64()
+        .expect("inspection reports real page coverage");
+    assert!(bytes > 0 && bytes <= before.len() as u64);
+    assert_eq!(
+        coverage["coverage_bytes_total"].as_u64(),
+        Some(before.len() as u64)
+    );
     assert_eq!(report["members"]["client.mappings.db"]["status"], "ok");
     assert_eq!(
         report["members"]["client.mappings.db"]["integrity"],

@@ -5,12 +5,12 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
 
-type Member = { status?: string; bytes?: number; sidecars?: string[]; integrity?: string[]; counts?: Record<string,number|null>; hydrus_version?: number; metadata_error?: string; error?: string; method?: string; services?: {id:number,type:number,name:string}[]; storage_roots?: {location:string,status:string}[]; saved_search_session_records?: Record<string,Record<string,number>|null>; metadata?: Member; };
+type Member = { coverage_bytes_done?:number; coverage_bytes_total?:number; status?: string; bytes?: number; sidecars?: string[]; integrity?: string[]; counts?: Record<string,number|null>; hydrus_version?: number; metadata_error?: string; error?: string; method?: string; services?: {id:number,type:number,name:string}[]; storage_roots?: {location:string,status:string}[]; saved_search_session_records?: Record<string,Record<string,number>|null>; metadata?: Member; };
 type Report = { mode?: string; status?: string; check?: string; warning?: string; members?: Record<string,Member>; files?: Record<string,Member>; source_bytes?:number; staged_core_bytes?:number; missing_required?:string[]; reference_validation?:{status:string;checks?:Record<string,number>;error?:string}; data_exports?:Record<string,{status?:string;rows?:number;unresolved?:number;skipped?:number;error?:string}>; version?:{version?:number;hydrus_version?:number}; services?: {name:string,type:number,type_pretty?:string}[]; stats?:Record<string,number>; sample_hashes?:number; sample_metadata_rows?:number; services_error?:string; stats_error?:string; pages_error?:string; sample_error?:string; current_pages?:PageNode; };
 type PageNode = {name?:string;type?:number;children?:PageNode[]};
-type Progress = {message:string;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number;database?:string;status?:string;heartbeat?:boolean};
+type Progress = {message:string;coverageOnly?:boolean;coverageBytesDone?:number;coverageBytesTotal?:number;tablesDone?:number;tablesTotal?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number;database?:string;status?:string;heartbeat?:boolean};
 type LogEntry = Progress & {time:number; id:number};
-type LiveStep = {message:string;status:string;since:number;lastActivity?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number};
+type LiveStep = {message:string;finished?:boolean;coverageBytesDone?:number;coverageBytesTotal?:number;tablesDone?:number;tablesTotal?:number;status:string;since:number;lastActivity?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number};
 function elapsed(ms:number){const seconds=Math.max(0,Math.floor(ms/1000));return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,"0")).join(":");}
 type Update = {number:number;notes:string;asset:string;size:number;digest:string};
 type Mode = "offline" | "api";
@@ -23,12 +23,14 @@ const labels:Record<string,string> = {
 };
 function statusLabel(s?:string,check?:string){if(s==="ok"&&check==="quick_check")return "Quick check passed";if(s==="ok"&&check==="integrity_check")return "Full check passed";if(s==="ok"&&check==="parallel_integrity_check")return "Parallel checks passed";return labels[s??""]??s?.replaceAll("_"," ")??"Unknown";}
 function tone(s?:string){return ["ok","sqlite_ok","known_checks_passed","connected","readable_rows_exported"].includes(s??"")?"ok":["failed","unreadable","integrity_errors","issues","missing","incomplete","access_unavailable","unavailable","interrupted_or_failed"].includes(s??"")?"err":"warn";}
+function percent(done:number,total:number){return total<=0?"0":(Math.floor(1000*Math.min(done,total)/total)/10).toLocaleString(undefined,{maximumFractionDigits:1});}
 function bytes(n?:number){if(n==null)return "Unknown";if(n<1024)return n+" B";const u=["KiB","MiB","GiB","TiB"];let v=n/1024,i=0;while(v>=1024&&i<u.length-1){v/=1024;i++;}return v.toLocaleString(undefined,{maximumFractionDigits:1})+" "+u[i];}
 const names:Record<string,string>={"client.db":"Library, services and saved sessions","client.master.db":"SHA-256 hashes and tag definitions","client.mappings.db":"Local tag associations","client.caches.db":"Rebuildable cache"};
 function PageTree({node}:{node?:PageNode}) {return node?.name ? <li>{node.name}{node.children?.length ? <ul>{node.children.map((c,i)=><PageTree key={i} node={c}/>)}</ul>:null}</li>:null}
 function MemberDetails({member}:{member:Member}){
  const d=member.metadata??member;
  return <div className="details">
+  {member.coverage_bytes_total!=null&&<p>Unique database pages read: <b>{bytes(member.coverage_bytes_done)} / {bytes(member.coverage_bytes_total)} ({percent(member.coverage_bytes_done??0,member.coverage_bytes_total)}%)</b> · read coverage, not integrity completion.</p>}
   {member.integrity?.length ? <p className={member.integrity[0]==="ok"?"ok":"err"}>{member.integrity.join("; ")}</p>:null}
   {member.error||d.metadata_error?<p className="err">{member.error??d.metadata_error}</p>:null}
   {member.sidecars?.length ? <p>Sidecars: {member.sidecars.join(", ")}</p>:null}
@@ -94,17 +96,25 @@ function App(){
  function record(p:Progress){
   const time=Date.now(),id=++seq.current;
   setLog(old=>[...old.slice(-499),{...p,time,id}]);
-  if(!p.heartbeat)setProgress(p);
+  if(!p.heartbeat&&!p.coverageOnly)setProgress(p);
   if(p.database){
    const db=p.database;
    setSteps(old=>{
     const previous=old[db];
-    if(p.heartbeat){
-     return previous?{...old,[db]:{...previous,lastActivity:time}}:old;
+    // Multiple table workers can emit out of order. Never move a measured
+    // coverage or table-task counter backwards during one inspection.
+    const coverage={
+     coverageBytesTotal:p.coverageBytesTotal??previous?.coverageBytesTotal,
+     coverageBytesDone:p.coverageBytesDone==null?previous?.coverageBytesDone:Math.max(previous?.coverageBytesDone??0,p.coverageBytesDone),
+     tablesTotal:p.tablesTotal??previous?.tablesTotal,
+     tablesDone:p.tablesDone==null?previous?.tablesDone:Math.max(previous?.tablesDone??0,p.tablesDone),
+    };
+    if(p.heartbeat||p.coverageOnly){
+     return previous?{...old,[db]:{...previous,...coverage,lastActivity:time}}:old;
     }
     const stepStatus=p.status??previous?.status??"checking";
     const changed=previous?.message!==p.message||previous?.status!==stepStatus;
-    return {...old,[db]:{message:p.message,status:stepStatus,since:changed?time:(previous?.since??time),lastActivity:previous?.lastActivity,bytesDone:p.bytesDone??undefined,bytesTotal:p.bytesTotal??undefined,pagesDone:p.pagesDone??undefined,pagesTotal:p.pagesTotal??undefined}};
+    return {...old,[db]:{...coverage,finished:previous?.finished||["ok","integrity_errors","unreadable"].includes(stepStatus),message:p.message,status:stepStatus,since:changed?time:(previous?.since??time),lastActivity:previous?.lastActivity,bytesDone:p.bytesDone??undefined,bytesTotal:p.bytesTotal??undefined,pagesDone:p.pagesDone??undefined,pagesTotal:p.pagesTotal??undefined}};
    });
   }
  }
@@ -146,6 +156,10 @@ function App(){
  const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers:full&&parallelTables?tableWorkers:workers,parallelTables:full&&parallelTables,cacheMib}});
  const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports,allowLowSpace:forceSpace}});
  const checkApi=()=>{const k=key;setKey("");void run("api_inspect",{port:Number(port),key:k});};
+ const coreSteps=Object.entries(steps).filter(([name])=>name!=="client.caches.db");
+ const excluded=coreSteps.filter(([,s])=>["missing","needs_staged_check"].includes(s.status)).length;
+ const checkTotal=3-excluded;
+ const checkDone=coreSteps.filter(([,s])=>s.finished).length;
  const estimated=report?.mode==="offline-inspection"&&report.members?(report.staged_core_bytes??Object.entries(report.members).filter(([n])=>n!=="client.caches.db").reduce((a,[,v])=>a+(v.bytes??0),0))*3:undefined;
  return <div className="shell">
   <aside><div className="brand"><div className="brand-icon">◈</div><div><b>Hydrus</b><span>DATABASE PROCESSOR</span></div></div>
@@ -169,15 +183,20 @@ function App(){
    <header><div><h1>{mode==="offline"?"Database recovery":"Live Client API"}</h1><p className="muted">{mode==="offline"?"Inspect an offline database, then recover to a separate copy.":"Inspect a working Hydrus client through authenticated read-only requests."}</p></div><span className="badge ok">Source protected</span></header>
    {(busy||log.length>0)&&<section className="card stack"><div className="row spread"><div className="row"><h2>Progress</h2>{started!==null&&<span className="badge neutral">{elapsed(now-started)}</span>}</div>{busy?<button className="btn" onClick={()=>{record({message:"Stopping safely…"});invoke("cancel").catch(e=>setError(String(e)));}}>Cancel safely</button>:report?<button className="btn" onClick={saveReport}>Save report…</button>:null}</div>
    <div role="status" aria-live="polite" className="row"><span className={busy?"dot running":"dot"}/>{progress.message}</div>
-   {busy&&<progress max={progress.bytesTotal||progress.pagesTotal||undefined} value={progress.bytesDone??progress.pagesDone??undefined}/>}
+   {operationCheck?<><div className="row spread"><small>Database check tasks finished</small><b>{checkDone} / {checkTotal}</b></div><progress aria-label="Database checks finished" max={checkTotal||1} value={checkDone}/></>:busy&&<progress max={progress.bytesTotal||progress.pagesTotal||undefined} value={progress.bytesDone??progress.pagesDone??undefined}/>}
    {Object.keys(steps).length>0&&<div className="live-steps">{Object.entries(steps).map(([name,s])=>{
     const stepStatus=!busy&&["checking","copying","queued"].includes(s.status)?"stopped":s.status;
     return <div className="live-step" key={name}><div className="row spread"><b>{name}</b><span className={"badge "+tone(stepStatus)}>{statusLabel(stepStatus,operationCheck)}</span></div><small>{s.message}</small>
     {busy&&s.status==="checking"&&<small>Current step: {elapsed(now-s.since)}{s.lastActivity?" · SQLite activity "+elapsed(now-s.lastActivity)+" ago":""}</small>}
+    {operationCheck&&<>
+      {s.coverageBytesTotal!=null?<><progress aria-label={`${name} unique page read coverage`} max={s.coverageBytesTotal||1} value={s.coverageBytesDone??0}/><small>Pages read: {bytes(s.coverageBytesDone??0)} / {bytes(s.coverageBytesTotal)} · {percent(s.coverageBytesDone??0,s.coverageBytesTotal)}%</small></>
+        : <><progress aria-label={`${name} check status`} max={1} value={stepStatus==="checking"?undefined:s.finished?1:0}/><small>{stepStatus==="checking"?"Waiting for measured coverage…":s.finished?"Check finished · read coverage unavailable":stepStatus==="queued"?"Queued":stepStatus==="deferred_rebuildable"?"Skipped · rebuildable":"Not scanned"}</small></>}
+      {s.tablesTotal!=null&&s.tablesTotal>0&&<><progress aria-label={`${name} table checks completed`} max={s.tablesTotal} value={s.tablesDone??0}/><small>{s.tablesDone??0} / {s.tablesTotal} table checks finished</small></>}
+    </>}
     {s.bytesTotal!=null&&<><progress max={s.bytesTotal||1} value={s.bytesDone??0}/><small>{bytes(s.bytesDone)} / {bytes(s.bytesTotal)}</small></>}
     {s.pagesTotal!=null&&<><progress max={s.pagesTotal||1} value={s.pagesDone??0}/><small>{s.pagesDone?.toLocaleString()} / {s.pagesTotal.toLocaleString()} pages</small></>}</div>
    })}</div>}
-   {log.length>0&&<><div className="row spread"><h3>Live operation log</h3><button className="btn" onClick={()=>{followLog.current=true;if(logBox.current)logBox.current.scrollTop=logBox.current.scrollHeight;}}>Jump to latest</button></div><div ref={logBox} role="log" aria-label="Live operation log" className="operation-log" onScroll={e=>{const el=e.currentTarget;followLog.current=el.scrollHeight-el.scrollTop-el.clientHeight<24;}}>{log.map(l=><div className="log-line" key={l.id}><time>{new Date(l.time).toLocaleTimeString()}</time><span>{l.database&&<b>{l.database} · </b>}{l.message}{l.bytesDone!=null&&l.bytesTotal!=null?" · "+bytes(l.bytesDone)+" / "+bytes(l.bytesTotal):l.pagesTotal!=null?" · "+l.pagesDone?.toLocaleString()+" / "+l.pagesTotal.toLocaleString()+" pages":""}</span></div>)}</div><small>Last 500 on-screen messages. Rotating operation logs are saved in the portable data folder (up to 15 MiB). SQLite does not supply a reliable percentage or ETA for integrity checks; activity events are shown only when SQLite reports them.</small></>}
+   {log.length>0&&<><div className="row spread"><h3>Live operation log</h3><button className="btn" onClick={()=>{followLog.current=true;if(logBox.current)logBox.current.scrollTop=logBox.current.scrollHeight;}}>Jump to latest</button></div><div ref={logBox} role="log" aria-label="Live operation log" className="operation-log" onScroll={e=>{const el=e.currentTarget;followLog.current=el.scrollHeight-el.scrollTop-el.clientHeight<24;}}>{log.map(l=><div className="log-line" key={l.id}><time>{new Date(l.time).toLocaleTimeString()}</time><span>{l.database&&<b>{l.database} · </b>}{l.message}{l.bytesDone!=null&&l.bytesTotal!=null?" · "+bytes(l.bytesDone)+" / "+bytes(l.bytesTotal):l.pagesTotal!=null?" · "+l.pagesDone?.toLocaleString()+" / "+l.pagesTotal.toLocaleString()+" pages":l.coverageBytesTotal!=null?" · coverage "+bytes(l.coverageBytesDone??0)+" / "+bytes(l.coverageBytesTotal):""}</span></div>)}</div><small>Last 500 on-screen messages. Rotating operation logs are saved in the portable data folder (up to 15 MiB). Read coverage counts unique full SQLite pages returned by the read-only file interface, not check completion. Index comparisons can continue after all pages have been read; no ETA is guessed. Parallel mode also counts completed tables.</small></>}
    {error&&<div role="alert" className="err">{error}</div>}{status&&<p className="ok">{status}</p>}</section>}
    {mode==="offline"?<>
     <section className="card stack"><div className="row spread"><h2>1. Inspect the database</h2><span className="badge ok">Read-only</span></div>
