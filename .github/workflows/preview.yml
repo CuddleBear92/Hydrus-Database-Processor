@@ -26,11 +26,11 @@ jobs:
           - os: windows-latest
             platform: windows-x64
             sqlite: sqlite3.exe
-            bundles: nsis
+            build_flags: --no-bundle
           - os: ubuntu-24.04
             platform: linux-x64
             sqlite: sqlite3
-            bundles: appimage
+            build_flags: --bundles appimage
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -64,7 +64,7 @@ jobs:
           python -m unittest discover -s tests -p test_native_processor.py -v
       - run: npm ci
       - name: Build and package Tauri desktop
-        run: npm run tauri -- build --bundles ${{ matrix.bundles }}
+        run: npm run tauri -- build ${{ matrix.build_flags }}
       - name: Assemble portable test build
         shell: bash
         run: |
@@ -74,14 +74,31 @@ jobs:
             cp target/release/hydrus-database-processor.exe portable/HydrusDatabaseProcessor/
             cp sqlite3.exe portable/HydrusDatabaseProcessor/resources/
             python -c "import shutil;shutil.make_archive('publish/HydrusDatabaseProcessor-windows-x64-preview','zip','portable','HydrusDatabaseProcessor')"
-            cp target/release/bundle/nsis/*.exe publish/
           else
             cp target/release/bundle/appimage/*.AppImage publish/HydrusDatabaseProcessor-linux-x64-preview.AppImage
           fi
+      - name: Smoke launch extracted Windows portable build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP "Hydrus portable smoke"
+          Expand-Archive publish/HydrusDatabaseProcessor-windows-x64-preview.zip -DestinationPath $folder
+          $app = Join-Path $folder "HydrusDatabaseProcessor"
+          $p = Start-Process -FilePath (Join-Path $app "hydrus-database-processor.exe") -ArgumentList "--gui-smoke" -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          if (-not $p.WaitForExit(90000)) {
+            Stop-Process -Id $p.Id -Force
+            throw "Portable GUI smoke timed out"
+          }
+          if ($p.ExitCode -ne 0) { throw "Portable GUI smoke failed: $($p.ExitCode)" }
+          if (-not (Test-Path (Join-Path $app "HydrusDatabaseProcessor-data"))) { throw "Portable WebView profile missing" }
       - name: Smoke launch packaged desktop under Xvfb
         if: runner.os == 'Linux'
         shell: bash
-        run: timeout 90s xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 ./publish/HydrusDatabaseProcessor-linux-x64-preview.AppImage --gui-smoke
+        run: |
+          mkdir -p "$RUNNER_TEMP/Hydrus portable smoke"
+          cp publish/*.AppImage "$RUNNER_TEMP/Hydrus portable smoke/"
+          timeout 90s xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 "$RUNNER_TEMP/Hydrus portable smoke/HydrusDatabaseProcessor-linux-x64-preview.AppImage" --gui-smoke
+          test -d "$RUNNER_TEMP/Hydrus portable smoke/HydrusDatabaseProcessor-data"
       - name: Verify packaged recovery CLI artifact
         shell: bash
         run: |
@@ -112,4 +129,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="preview-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" artifacts/*/* --target "$GITHUB_SHA" --prerelease --title "Rust + Tauri Preview ${GITHUB_RUN_NUMBER}" --notes "Experimental copy-first diagnostic/recovery build using the shared Rust engine. Use only an offline copy. No automatic live restore, cache regeneration or backup merge. See issue #2."
+          gh release create "$tag" artifacts/*/* --target "$GITHUB_SHA" --prerelease --title "Rust + Tauri Preview ${GITHUB_RUN_NUMBER}" --notes "Portable-only experimental copy-first diagnostic/recovery build using the shared Rust engine. Use only an offline copy. No automatic live restore, cache regeneration or backup merge. See issue #2."

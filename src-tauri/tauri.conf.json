@@ -8,5 +8,5 @@
     "windows": [{"label":"main","title":"Hydrus Database Processor · Preview","width":1100,"height":790,"minWidth":800,"minHeight":600,"theme":"Dark"}],
     "security": {"csp":"default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"}
   },
-  "bundle":{"active":true,"targets":["nsis","appimage","deb"],"resources":["resources/*"],"icon":["icons/icon.png","icons/icon.ico"]}
+  "bundle":{"active":true,"targets":["appimage"],"resources":["resources/*"],"icon":["icons/icon.png","icons/icon.ico"]}
 }

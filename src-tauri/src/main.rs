@@ -67,7 +67,10 @@ async fn recover(app: tauri::AppHandle, request: RecoverRequest) -> Result<Value
                 "sqlite3"
             })
     } else {
-        return Err("Bundled SQLite recovery shell missing. Reinstall the preview.".into());
+        return Err(
+            "Bundled SQLite recovery shell missing. Extract the entire portable preview again."
+                .into(),
+        );
     };
     task(app, move |job| {
         hydrus_recovery::recover(request, &tool, &job)
@@ -118,6 +121,20 @@ fn gui_ready(app: tauri::AppHandle) {
     }
 }
 fn main() {
+    // The WebView's own cache/profile otherwise defaults to AppData or XDG data.
+    // An AppImage executes from a temporary mount; use the original image path.
+    let exe = std::env::current_exe().expect("Cannot locate portable executable");
+    #[cfg(target_os = "linux")]
+    let exe = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .unwrap_or(exe);
+    let data = exe
+        .parent()
+        .expect("Portable executable has no parent folder")
+        .join("HydrusDatabaseProcessor-data");
+    let mut context = tauri::generate_context!();
+    context.config_mut().app.windows[0].data_directory = Some(data);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Running::default())
@@ -140,6 +157,6 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error running Hydrus Database Processor")
 }
