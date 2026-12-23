@@ -1,9 +1,18 @@
 name: Preview build
 on:
   push:
-    branches: [main]
+    branches: [main, rust-tauri-preview]
     paths:
-      - "**.py"
+      - "crates/**"
+      - "src-tauri/**"
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "package*.json"
+      - "tsconfig.json"
+      - "index.html"
+      - "fetch_sqlite.py"
       - ".github/workflows/preview.yml"
   workflow_dispatch:
 permissions:
@@ -17,47 +26,80 @@ jobs:
           - os: windows-latest
             platform: windows-x64
             sqlite: sqlite3.exe
+            bundles: nsis
           - os: ubuntu-24.04
             platform: linux-x64
             sqlite: sqlite3
+            bundles: appimage
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
-      - name: Get SQLite recovery shell
-        run: python fetch_sqlite.py
-      - name: Test offline recovery and API preview
-        run: python -m unittest discover -s tests -v
-      - name: Package desktop + JSON CLI
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev libfuse2t64 xvfb
+      - name: Get pinned SQLite tool
+        shell: bash
         run: |
-          python -m pip install pyinstaller==6.22.3
-          python -m PyInstaller --noconfirm --clean --onedir --name HydrusDatabaseProcessor --add-binary "${{ matrix.sqlite }}:tools" main.py
-      - name: Verify packaged CLI
+          python fetch_sqlite.py
+          cp "${{ matrix.sqlite }}" src-tauri/resources/
+      - name: Native recovery safety and parity tests
+        shell: bash
+        run: |
+          cargo test --locked --release -p hydrus-recovery
+          cargo build --locked --release -p hydrus-recovery --bin hydrus-recovery
+          suffix=""
+          if [ "${{ runner.os }}" = "Windows" ]; then suffix=".exe"; fi
+          export HYDRUS_RECOVERY_EXE="${{ github.workspace }}/target/release/hydrus-recovery${suffix}"
+          export HYDRUS_SQLITE_TOOL="${{ github.workspace }}/${{ matrix.sqlite }}"
+          python -m unittest discover -s tests -p test_native_processor.py -v
+      - run: npm ci
+      - name: Build and package Tauri desktop
+        run: npm run tauri -- build --bundles ${{ matrix.bundles }}
+      - name: Assemble portable test build
+        shell: bash
+        run: |
+          mkdir -p publish
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            mkdir -p portable/HydrusDatabaseProcessor/resources
+            cp target/release/hydrus-database-processor.exe portable/HydrusDatabaseProcessor/
+            cp sqlite3.exe portable/HydrusDatabaseProcessor/resources/
+            python -c "import shutil;shutil.make_archive('publish/HydrusDatabaseProcessor-windows-x64-preview','zip','portable','HydrusDatabaseProcessor')"
+            cp target/release/bundle/nsis/*.exe publish/
+          else
+            cp target/release/bundle/appimage/*.AppImage publish/HydrusDatabaseProcessor-linux-x64-preview.AppImage
+          fi
+      - name: Smoke launch packaged desktop under Xvfb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: timeout 90s xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 ./publish/HydrusDatabaseProcessor-linux-x64-preview.AppImage --gui-smoke
+      - name: Verify packaged recovery CLI artifact
         shell: bash
         run: |
           suffix=""
           if [ "${{ runner.os }}" = "Windows" ]; then suffix=".exe"; fi
-          "./dist/HydrusDatabaseProcessor/HydrusDatabaseProcessor${suffix}" --help
-          python tests/check_package.py "./dist/HydrusDatabaseProcessor/HydrusDatabaseProcessor${suffix}"
-      - name: Launch packaged desktop under Xvfb
-        if: runner.os == 'Linux'
-        run: xvfb-run -a ./dist/HydrusDatabaseProcessor/HydrusDatabaseProcessor --gui-smoke
-      - name: Archive preview
-        shell: bash
-        run: python -c "import shutil; shutil.make_archive('HydrusDatabaseProcessor-${{ matrix.platform }}-preview', 'zip', 'dist', 'HydrusDatabaseProcessor')"
+          mkdir -p engine
+          cp "target/release/hydrus-recovery${suffix}" engine/
+          cp "${{ matrix.sqlite }}" engine/
+          python -c "import shutil;shutil.make_archive('publish/HydrusRecoveryCLI-${{ matrix.platform }}','zip','engine')"
       - uses: actions/upload-artifact@v4
         with:
           name: HydrusDatabaseProcessor-${{ matrix.platform }}-preview
-          path: HydrusDatabaseProcessor-${{ matrix.platform }}-preview.zip
+          path: publish/*
           if-no-files-found: error
   publish-preview:
     needs: package
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/rust-tauri-preview' || github.ref == 'refs/heads/main'
     permissions:
       contents: write
     steps:
@@ -70,4 +112,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="preview-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" artifacts/*/*.zip --target "$GITHUB_SHA" --prerelease --title "Preview ${GITHUB_RUN_NUMBER}" --notes "Experimental copy-first diagnostic/recovery build. Use only an offline copy. No automatic live restore, cache regeneration or backup merge. See README and issue #1."
+          gh release create "$tag" artifacts/*/* --target "$GITHUB_SHA" --prerelease --title "Rust + Tauri Preview ${GITHUB_RUN_NUMBER}" --notes "Experimental copy-first diagnostic/recovery build using the shared Rust engine. Use only an offline copy. No automatic live restore, cache regeneration or backup merge. See issue #2."

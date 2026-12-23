@@ -5,3 +5,8 @@ build/
 *.spec
 sqlite3
 sqlite3.exe
+node_modules/
+target/
+src-tauri/gen/
+src-tauri/resources/sqlite3
+src-tauri/resources/sqlite3.exe

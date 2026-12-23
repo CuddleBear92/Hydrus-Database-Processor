@@ -11,7 +11,32 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-import processor as p
+import os
+class Native:
+    DBS=("client.db","client.master.db","client.mappings.db","client.caches.db")
+    @staticmethod
+    def call(*args, key=None):
+        cmd=[os.environ["HYDRUS_RECOVERY_EXE"],*map(str,args)]
+        completed=subprocess.run(cmd,input=key,encoding="utf-8",capture_output=True)
+        data=json.loads(completed.stdout)
+        if completed.returncode: raise ValueError(data)
+        return data
+    @classmethod
+    def inspect(cls,source,offline_confirmed=False,**kw):
+        return cls.call("inspect",source,*(["--offline-confirmed"] if offline_confirmed else []))
+    @classmethod
+    def recover(cls,source,output,offline_confirmed=False,**kw):
+        return cls.call("recover",source,output,*(["--offline-confirmed"] if offline_confirmed else []))
+    @staticmethod
+    def sqlite_tool(): return os.environ["HYDRUS_SQLITE_TOOL"]
+    @classmethod
+    def validate_references(cls,source):
+        with tempfile.TemporaryDirectory() as folder:
+            return cls.recover(source,Path(folder)/"out",offline_confirmed=True)["reference_validation"]
+    @classmethod
+    def api_inventory(cls,port,key):
+        return cls.call("api","--port",port,"--key-stdin",key=key+"\n")
+p=Native
 
 def create_db(path, sql):
     with contextlib.closing(sqlite3.connect(path)) as db, db: db.executescript(sql)
@@ -60,7 +85,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_inspect_and_cli_do_not_change_source(self):
         before=digests(self.source)
-        result=json.loads(subprocess.check_output([sys.executable,"main.py","inspect",str(self.source),"--offline-confirmed"],stderr=subprocess.DEVNULL))
+        result=p.inspect(self.source,offline_confirmed=True)
         self.assertEqual(result["members"][p.DBS[0]]["hydrus_version"],660)
         self.assertEqual(result["members"][p.DBS[1]]["counts"]["hashes"],1)
         self.assertEqual(result["members"][p.DBS[3]]["status"],"deferred_rebuildable")
@@ -139,19 +164,6 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result["status"],"issues")
         self.assertEqual(result["checks"]["current_mappings_10:missing_hash_or_tag"],1)
 
-    def test_source_change_aborts_before_repair(self):
-        before=digests(self.source)
-        changed=False
-        def progress(msg):
-            nonlocal changed
-            if msg.startswith("Copying") and not changed:
-                changed=True
-                with contextlib.closing(sqlite3.connect(self.source/p.DBS[2])) as db, db: db.execute("INSERT INTO current_mappings_10 VALUES(1,2)")
-        output=self.root/"changed"
-        with self.assertRaises(ValueError): p.recover(self.source,output,offline_confirmed=True,progress=progress)
-        self.assertEqual(list((output/"candidate").iterdir()),[])
-        self.assertEqual(json.loads((output/"report.json").read_text())["status"],"interrupted_or_failed")
-        self.assertNotEqual(before,digests(self.source))
 
 class ApiTests(unittest.TestCase):
     def test_api_inventory_gets_only_and_does_not_export_key(self):

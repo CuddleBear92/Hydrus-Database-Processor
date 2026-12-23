@@ -1,12 +1,12 @@
 # Hydrus Database Processor
 
-Experimental standalone utility for diagnosing and recovering a Hydrus Network library, including libraries which cannot start. It is developed alongside [Argonaut #79](https://github.com/The-Nautilus-Society/Argonaut/issues/79), with one headless recovery engine and a standalone desktop UI. Follow the development roadmap in [issue #1](https://github.com/CuddleBear92/Hydrus-Database-Processor/issues/1).
+Experimental standalone utility for diagnosing and recovering a Hydrus Network library, including libraries which cannot start. It is developed alongside [Argonaut #79](https://github.com/The-Nautilus-Society/Argonaut/issues/79), with a shared Rust recovery crate and a standalone Tauri/React desktop UI using Argonaut’s dark design language. Follow the development roadmap in [issue #1](https://github.com/CuddleBear92/Hydrus-Database-Processor/issues/1).
 
 **This is a preview, not a disaster-recovery guarantee.** Do not use a failing drive as a recovery destination, modify your only database copy, or replace your existing library with a generated candidate. A successful SQLite check does not guarantee that data was not lost.
 
 ## Downloads
 
-Preview Windows and Linux x64 portable ZIPs are built by [GitHub Actions](https://github.com/CuddleBear92/Hydrus-Database-Processor/actions) and published as [prereleases](https://github.com/CuddleBear92/Hydrus-Database-Processor/releases). Extract the entire ZIP and run **HydrusDatabaseProcessor** (Windows: `HydrusDatabaseProcessor.exe`). The bundled SQLite shell (under the program's internal tools directory) and other dependencies must stay alongside the program. Linux preview requires Ubuntu 24.04 or a compatible recent x64 distribution (glibc 2.39 or newer); users may need to mark the extracted binary and bundled SQLite shell executable. No installer, internet access, or running Hydrus instance is required for offline recovery.
+The [releases page](https://github.com/CuddleBear92/Hydrus-Database-Processor/releases) provides prerelease Windows portable ZIP/NSIS installer and Linux AppImage packages from [GitHub Actions](https://github.com/CuddleBear92/Hydrus-Database-Processor/actions). Extract the entire Windows ZIP and run the executable; keep the resources folder beside it. Linux requires Ubuntu 24.04 or a compatible recent x64 distribution (glibc 2.39 or newer). Offline recovery runs locally and does not require a running Hydrus instance. The first Python/Tk preview is retained at [preview-2](https://github.com/CuddleBear92/Hydrus-Database-Processor/releases/tag/preview-2) for comparisons. No Python runtime is needed in the new native desktop packages.
 
 ## Choose the appropriate route
 
@@ -37,20 +37,27 @@ Read the report, verify references, and attempt Hydrus boot only on a **disposab
 
 ## Architecture and local development
 
-`processor.py` holds the actual recovery and read-only Client API operations. `main.py` is a small desktop wrapper and also exposes a JSON CLI. Argonaut can call the same packaged engine as a sidecar and render results in its own UI; no second recovery implementation.
+The versioned `crates/recovery` package (`hydrus-recovery`) implements inspection, recovery, read-only Client API inventory, streaming exports and typed requests/progress/cancellation independently of the UI. `src-tauri` exposes these operations as local IPC; `src` is the dark React/TypeScript frontend. Argonaut can depend on the same pinned Rust crate (integration follows validation on a separate branch) without duplicating recovery or shipping Python.
 
-Python 3.12+, Tk for the desktop, and the pinned official SQLite recovery CLI. Build-time only download: `python fetch_sqlite.py` verifies the upstream archive hash and extracts the platform binary.
+Build/test prerequisites: stable Rust, Node.js 22+, platform Tauri dependencies and Python 3.12 for the fixture tests and pinned official SQLite tool download. Runtime has no Python requirement.
 
 ```sh
 python fetch_sqlite.py
-python -m unittest discover -s tests -v
-python main.py
-python main.py inspect "/path/to/db" --offline-confirmed --full
-python main.py recover "/path/to/db" "/path/to/new-output" --offline-confirmed
-python main.py api --port 45869
+# Copy sqlite3 (Windows: sqlite3.exe) into src-tauri/resources/
+cargo test --locked -p hydrus-recovery
+npm ci
+npm run tauri -- dev
 ```
 
-All headless actions return JSON on stdout and progress messages on stderr. Pass `--no-export` to recover if you only want the database candidate. API keys are prompted for or supplied via `--key-stdin`, never command-line arguments. No automatic import into Argonaut yet; the integration will use a pinned, tested engine artifact.
+The optional standalone `hydrus-recovery` CLI returns JSON on stdout and progress on stderr. Build with `cargo build --release -p hydrus-recovery`. Set `HYDRUS_SQLITE_TOOL` to the extracted official SQLite recovery executable for the recover command.
+
+```sh
+hydrus-recovery inspect "/path/to/db" --offline-confirmed --full
+hydrus-recovery recover "/path/to/db" "/path/to/new-output" --offline-confirmed
+hydrus-recovery api --key-stdin --port 45869
+```
+
+Pass `--no-export` to recover if you only want the candidate; provide the API key only on stdin. The desktop UI exposes a cancellation button, with progress and human-readable per-file reports; raw JSON remains available for troubleshooting. No automatic import into Argonaut yet: the integration will use the shared crate after standalone validation.
 
 ## Research baseline
 
@@ -59,4 +66,4 @@ All headless actions return JSON on stdout and progress messages on stderr. Pass
 - [Hydrus API documentation](https://hydrusnetwork.github.io/hydrus/developer_api.html).
 - [Upstream schema revision](https://github.com/hydrusnetwork/hydrus/tree/a37beccd588b808823b09de0c621ae6ddad3829d): ClientDB, ClientDBMaster, ClientDBMappingsStorage, ClientDBServices, ClientDBFilesPhysicalStorage and ClientDBSerialisable; serialisable type identifiers are in HydrusSerialisable. Type/shape checks are intentionally limited; unknown schemas and versions need further validation. No raw options, cookie or API credential export.
 
-The preview's automated tests use synthetic databases, including an intentionally corrupted SQLite index, missing companion, WAL snapshot, source modification, orphan references, and a local mock API. They prove specific behavior, not universal recovery of real Hydrus versions or disks.
+The native crate and CLI parity tests use synthetic databases, including an intentionally corrupted SQLite index, missing companion, WAL snapshot, source modification, orphan references, and a local mock API. They prove specific behavior, not universal recovery of real Hydrus versions or disks.

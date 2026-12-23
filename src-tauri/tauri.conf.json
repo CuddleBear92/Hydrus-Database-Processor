@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Hydrus Database Processor",
+  "version": "0.2.0",
+  "identifier": "com.cuddlebear.hydrusprocessor",
+  "build": {"beforeDevCommand": "npm run dev", "devUrl": "http://localhost:1420", "beforeBuildCommand": "npm run build", "frontendDist": "../dist"},
+  "app": {
+    "windows": [{"label":"main","title":"Hydrus Database Processor · Preview","width":1100,"height":790,"minWidth":800,"minHeight":600,"theme":"Dark"}],
+    "security": {"csp":"default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"}
+  },
+  "bundle":{"active":true,"targets":["nsis","appimage","deb"],"resources":["resources/*"],"icon":["icons/icon.png","icons/icon.ico"]}
+}

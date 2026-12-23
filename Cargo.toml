@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/recovery", "src-tauri"]
+default-members = ["crates/recovery"]
+resolver = "2"
+
+[profile.release]
+strip = true
