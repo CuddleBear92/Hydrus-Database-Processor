@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -8,11 +8,14 @@ import "./styles.css";
 type Member = { status?: string; bytes?: number; sidecars?: string[]; integrity?: string[]; counts?: Record<string,number|null>; hydrus_version?: number; metadata_error?: string; error?: string; method?: string; services?: {id:number,type:number,name:string}[]; storage_roots?: {location:string,status:string}[]; saved_search_session_records?: Record<string,Record<string,number>|null>; metadata?: Member; };
 type Report = { mode?: string; status?: string; check?: string; warning?: string; members?: Record<string,Member>; files?: Record<string,Member>; source_bytes?:number; staged_core_bytes?:number; missing_required?:string[]; reference_validation?:{status:string;checks?:Record<string,number>;error?:string}; data_exports?:Record<string,{status?:string;rows?:number;unresolved?:number;skipped?:number;error?:string}>; version?:{version?:number;hydrus_version?:number}; services?: {name:string,type:number,type_pretty?:string}[]; stats?:Record<string,number>; sample_hashes?:number; sample_metadata_rows?:number; services_error?:string; stats_error?:string; pages_error?:string; sample_error?:string; current_pages?:PageNode; };
 type PageNode = {name?:string;type?:number;children?:PageNode[]};
-type Progress = {message:string;bytesDone?:number;bytesTotal?:number};
+type Progress = {message:string;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number;database?:string;status?:string;heartbeat?:boolean};
+type LogEntry = Progress & {time:number; id:number};
+type LiveStep = {message:string;status:string;since:number;lastActivity?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number};
+function elapsed(ms:number){const seconds=Math.max(0,Math.floor(ms/1000));return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,"0")).join(":");}
 type Mode = "offline" | "api";
 const labels:Record<string,string> = {
   ok:"SQLite check passed", sqlite_ok:"SQLite check passed", missing:"Missing required file", missing_rebuildable:"Missing rebuildable cache", deferred_rebuildable:"Rebuildable · skipped",
-  needs_staged_check:"Sidecars present · stage first", unreadable:"Unreadable", integrity_errors:"Integrity errors", failed:"Failed", checking:"Checking",
+  queued:"Queued", copying:"Copying", staged:"Staged", stopped:"Stopped / incomplete", needs_staged_check:"Sidecars present · stage first", unreadable:"Unreadable", integrity_errors:"Integrity errors", failed:"Failed", checking:"Checking",
   candidate_needs_hydrus_validation:"Candidate needs Hydrus validation", candidate_has_unresolved_references:"Unresolved references", partial_salvage:"Partial salvage",
   known_checks_passed:"Known reference checks passed", issues:"Reference issues", unknown:"Unknown", connected:"Connected", unavailable:"Unavailable", access_unavailable:"API access unavailable",
   readable_rows_exported:"Readable rows exported", incomplete:"Incomplete", interrupted_or_failed:"Interrupted or failed"
@@ -65,12 +68,35 @@ function App(){
  const [mode,setMode]=useState<Mode>("offline"),[source,setSource]=useState(""),[output,setOutput]=useState(""),[offline,setOffline]=useState(false),[full,setFull]=useState(false),[exports,setExports]=useState(true);
  const [port,setPort]=useState("45869"),[key,setKey]=useState(""),[report,setReport]=useState<Report|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(""),[progress,setProgress]=useState<Progress>({message:"Ready"}),[confirm,setConfirm]=useState(false);
  const [status,setStatus]=useState("");
+ const [workers,setWorkers]=useState(2);
+ const [steps,setSteps]=useState<Record<string,LiveStep>>({}),[log,setLog]=useState<LogEntry[]>([]);
+ const [started,setStarted]=useState<number|null>(null),[now,setNow]=useState(Date.now());
+ const seq=useRef(0),logBox=useRef<HTMLDivElement>(null),followLog=useRef(true);
+ function record(p:Progress){
+  const time=Date.now(),id=++seq.current;
+  setLog(old=>[...old.slice(-499),{...p,time,id}]);
+  if(!p.heartbeat)setProgress(p);
+  if(p.database){
+   const db=p.database;
+   setSteps(old=>{
+    const previous=old[db];
+    if(p.heartbeat){
+     return previous?{...old,[db]:{...previous,lastActivity:time}}:old;
+    }
+    const stepStatus=p.status??previous?.status??"checking";
+    const changed=previous?.message!==p.message||previous?.status!==stepStatus;
+    return {...old,[db]:{message:p.message,status:stepStatus,since:changed?time:(previous?.since??time),lastActivity:previous?.lastActivity,bytesDone:p.bytesDone??undefined,bytesTotal:p.bytesTotal??undefined,pagesDone:p.pagesDone??undefined,pagesTotal:p.pagesTotal??undefined}};
+   });
+  }
+ }
  useEffect(()=>{
   invoke("gui_ready").catch(()=>{});
   let disposed=false;const unsubs: (()=>void)[]=[];
-  for(const p of [listen<Progress>("recovery-progress",e=>setProgress(e.payload)),listen("recovery-close-pending",()=>setProgress({message:"Stopping safely… close again when finished."}))])p.then(u=>disposed?u():unsubs.push(u)).catch(()=>{});
+  for(const p of [listen<Progress>("recovery-progress",e=>record(e.payload)),listen("recovery-close-pending",()=>record({message:"Stopping safely… close again when finished."}))])p.then(u=>disposed?u():unsubs.push(u)).catch(()=>{});
   return()=>{disposed=true;unsubs.forEach(u=>u());};
  },[]);
+ useEffect(()=>{if(!busy)return;const id=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(id)},[busy]);
+ useEffect(()=>{if(followLog.current&&logBox.current)logBox.current.scrollTop=logBox.current.scrollHeight;},[log]);
  async function browse(which:"source"|"output"){
   try{
    const value=await open({directory:true,multiple:false,title:which==="source"?"Select extracted Hydrus database folder":"Select parent of new recovery folder",defaultPath:which==="source"?source||undefined:output||undefined});
@@ -81,10 +107,11 @@ function App(){
   }catch(e){setError(String(e))}
  }
  async function run(command:string,params:Record<string,unknown>){
-  setBusy(true);setError("");setStatus("");setReport(null);setProgress({message:"Preparing…"});setConfirm(false);
-  try{const r=await invoke<Report>(command,params);setReport(r);setProgress({message:"Complete · Review results"});}
-  catch(e){setError(String(e));setProgress({message:"Stopped · Review error and any staged output"});}
-  finally{setBusy(false)}
+  setBusy(true);setError("");setStatus("");setReport(null);setSteps({});setLog([]);followLog.current=true;
+  const start=Date.now();setStarted(start);setNow(start);record({message:"Preparing…"});setConfirm(false);
+  try{const r=await invoke<Report>(command,params);setReport(r);record({message:"Complete · Review results"});}
+  catch(e){setError(String(e));record({message:"Stopped · Review error and any staged output"});}
+  finally{setNow(Date.now());setBusy(false)}
  }
  async function saveReport(){
   if(!report)return;
@@ -92,7 +119,7 @@ function App(){
   catch(e){setError(String(e))}
  }
  const canOffline=source.trim()!==""&&offline&&!busy;
- const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline}});
+ const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers}});
  const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports}});
  const checkApi=()=>{const k=key;setKey("");void run("api_inspect",{port:Number(port),key:k});};
  const estimated=report?.mode==="offline-inspection"&&report.members?Object.entries(report.members).filter(([n])=>n!=="client.caches.db").reduce((a,[,v])=>a+(v.bytes??0),0)*3:undefined;
@@ -105,11 +132,24 @@ function App(){
   </aside>
   <main>
    <header><div><h1>{mode==="offline"?"Database recovery":"Live Client API"}</h1><p className="muted">{mode==="offline"?"Inspect an offline database, then recover to a separate copy.":"Inspect a working Hydrus client through authenticated read-only requests."}</p></div><span className="badge ok">Source protected</span></header>
+   {(busy||log.length>0)&&<section className="card stack"><div className="row spread"><div className="row"><h2>Progress</h2>{started!==null&&<span className="badge neutral">{elapsed(now-started)}</span>}</div>{busy?<button className="btn" onClick={()=>{record({message:"Stopping safely…"});invoke("cancel").catch(e=>setError(String(e)));}}>Cancel safely</button>:report?<button className="btn" onClick={saveReport}>Save report…</button>:null}</div>
+   <div role="status" aria-live="polite" className="row"><span className={busy?"dot running":"dot"}/>{progress.message}</div>
+   {busy&&<progress max={progress.bytesTotal||progress.pagesTotal||undefined} value={progress.bytesDone??progress.pagesDone??undefined}/>}
+   {Object.keys(steps).length>0&&<div className="live-steps">{Object.entries(steps).map(([name,s])=>{
+    const stepStatus=!busy&&["checking","copying","queued"].includes(s.status)?"stopped":s.status;
+    return <div className="live-step" key={name}><div className="row spread"><b>{name}</b><span className={"badge "+tone(stepStatus)}>{statusLabel(stepStatus)}</span></div><small>{s.message}</small>
+    {busy&&s.status==="checking"&&<small>Current step: {elapsed(now-s.since)}{s.lastActivity?" · SQLite activity "+elapsed(now-s.lastActivity)+" ago":""}</small>}
+    {s.bytesTotal!=null&&<><progress max={s.bytesTotal||1} value={s.bytesDone??0}/><small>{bytes(s.bytesDone)} / {bytes(s.bytesTotal)}</small></>}
+    {s.pagesTotal!=null&&<><progress max={s.pagesTotal||1} value={s.pagesDone??0}/><small>{s.pagesDone?.toLocaleString()} / {s.pagesTotal.toLocaleString()} pages</small></>}</div>
+   })}</div>}
+   {log.length>0&&<><div className="row spread"><h3>Live operation log</h3><button className="btn" onClick={()=>{followLog.current=true;if(logBox.current)logBox.current.scrollTop=logBox.current.scrollHeight;}}>Jump to latest</button></div><div ref={logBox} role="log" aria-label="Live operation log" className="operation-log" onScroll={e=>{const el=e.currentTarget;followLog.current=el.scrollHeight-el.scrollTop-el.clientHeight<24;}}>{log.map(l=><div className="log-line" key={l.id}><time>{new Date(l.time).toLocaleTimeString()}</time><span>{l.database&&<b>{l.database} · </b>}{l.message}{l.bytesDone!=null&&l.bytesTotal!=null?" · "+bytes(l.bytesDone)+" / "+bytes(l.bytesTotal):l.pagesTotal!=null?" · "+l.pagesDone?.toLocaleString()+" / "+l.pagesTotal.toLocaleString()+" pages":""}</span></div>)}</div><small>Last 500 operation messages. SQLite does not supply a reliable percentage or ETA for integrity checks; activity events are shown only when SQLite reports them.</small></>}
+   {error&&<div role="alert" className="err">{error}</div>}{status&&<p className="ok">{status}</p>}</section>}
    {mode==="offline"?<>
     <section className="card stack"><div className="row spread"><h2>1. Inspect the database</h2><span className="badge ok">Read-only</span></div>
      <label>Source database directory</label><div className="row"><input value={source} onChange={e=>{setSource(e.target.value);setReport(null);setOffline(false)}} placeholder="Select the folder containing client.db" disabled={busy}/><button className="btn" onClick={()=>browse("source")} disabled={busy}>Browse…</button></div>
      <label className="check"><input type="checkbox" checked={offline} onChange={e=>setOffline(e.target.checked)} disabled={busy}/> Hydrus is completely shut down for this database set.</label>
      <label className="check"><input type="checkbox" checked={full} onChange={e=>setFull(e.target.checked)} disabled={busy}/> Full integrity check (slower on large databases)</label>
+     <div className="row"><label htmlFor="workers">Concurrent database checks</label><select id="workers" value={workers} onChange={e=>setWorkers(Number(e.target.value))} disabled={busy}><option value={1}>1 · HDD / low load</option><option value={2}>2 · Balanced SSD</option><option value={3}>3 · Fast SSD</option></select></div><p className="muted small">Runs independent files concurrently; a single SQLite integrity check is not split across cores. Three checks can be slower on a busy disk.</p>
      <div><button className="btn primary" disabled={!canOffline} onClick={inspect}>Inspect read-only</button></div>
      <p className="muted small">No source writes, upgrades, cache rebuilding or media movement. Files with journals or WAL need a separate staged check.</p>
     </section>
@@ -121,7 +161,7 @@ function App(){
      <div><button className="btn" disabled={!canOffline||!output.trim()} onClick={()=>setConfirm(true)}>Recover to new directory</button></div>
     </section>
    </>:<section className="card stack"><h2>Connect to local Hydrus</h2><label>Client API port</label><input value={port} onChange={e=>setPort(e.target.value)} disabled={busy}/><label>Client API access key</label><input type="password" value={key} onChange={e=>setKey(e.target.value)} disabled={busy} placeholder="64 hexadecimal characters"/><p className="muted small">Connects only to 127.0.0.1. The key is not saved or included in reports. No downloads, imports or changes are requested.</p><div><button className="btn primary" disabled={busy||!(/^[a-fA-F0-9]{64}$/).test(key)||!Number.isInteger(Number(port))||Number(port)<1||Number(port)>65535} onClick={checkApi}>Inspect running Hydrus</button></div></section>}
-   <section className="card stack"><div className="row spread"><h2>Progress</h2>{busy?<button className="btn" onClick={()=>{setProgress({message:"Stopping safely…"});invoke("cancel").catch(e=>setError(String(e)));}}>Cancel safely</button>:report?<button className="btn" onClick={saveReport}>Save report…</button>:null}</div><div role="status" aria-live="polite" className="row"><span className={busy?"dot running":"dot"}/>{progress.message}</div>{busy&&<progress max={progress.bytesTotal||undefined} value={progress.bytesDone??undefined}/>} {error&&<div role="alert" className="err">{error}</div>}{status&&<p className="ok">{status}</p>}</section>
+
    {report&&<ReportView report={report}/>}
   </main>
   {confirm&&<div className="overlay" onClick={()=>setConfirm(false)}><section role="dialog" aria-modal="true" className="card dialog stack" onClick={e=>e.stopPropagation()}><h2>Start a separate recovery?</h2><p>Keep the original backup intact. Recovery may take hours, create a large staged copy and produce incomplete data. The new destination must not already exist.</p><code>{output}</code><div className="row end"><button className="btn" onClick={()=>setConfirm(false)}>Cancel</button><button className="btn primary" onClick={recover}>Create recovery copy</button></div></section></div>}

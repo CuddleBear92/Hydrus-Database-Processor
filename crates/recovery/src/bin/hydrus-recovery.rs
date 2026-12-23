@@ -18,7 +18,7 @@ fn run() -> Result<serde_json::Value> {
     };
     let confirmed = args.iter().any(|a| a == "--offline-confirmed");
     match args.first().map(String::as_str){
-        Some("inspect")=>inspect(InspectRequest{source:arg(1)?.into(),full:args.iter().any(|a|a=="--full"),offline_confirmed:confirmed},&job),
+        Some("inspect")=>inspect(InspectRequest{source:arg(1)?.into(),full:args.iter().any(|a|a=="--full"),offline_confirmed:confirmed,workers:args.iter().position(|a|a=="--workers").map(|i|arg(i+1).and_then(|s|s.parse::<usize>().map_err(|e|e.to_string()))).transpose()?.unwrap_or(1)},&job),
         Some("recover")=>{
             let tool=std::env::var_os("HYDRUS_SQLITE_TOOL").map(PathBuf::from).ok_or("Set HYDRUS_SQLITE_TOOL to the official SQLite recovery executable")?;
             recover(RecoverRequest{source:arg(1)?.into(),output:arg(2)?.into(),offline_confirmed:confirmed,export_metadata:!args.iter().any(|a|a=="--no-export")},&tool,&job)
@@ -29,7 +29,7 @@ fn run() -> Result<serde_json::Value> {
             let mut key=String::new();io::stdin().lock().read_line(&mut key)?;
             api_inventory(port,key.trim(),&job)
         },
-        _=>Err("Usage: inspect <source> --offline-confirmed [--full] | recover <source> <new-output> --offline-confirmed [--no-export] | api --key-stdin [--port 45869]".into()),
+        _=>Err("Usage: inspect <source> --offline-confirmed [--full] [--workers 1|2|3] | recover <source> <new-output> --offline-confirmed [--no-export] | api --key-stdin [--port 45869]".into()),
     }
 }
 fn main() {

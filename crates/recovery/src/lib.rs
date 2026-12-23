@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     thread,
@@ -35,11 +35,18 @@ pub struct Progress {
     pub message: String,
     pub bytes_done: Option<u64>,
     pub bytes_total: Option<u64>,
+    pub pages_done: Option<u64>,
+    pub pages_total: Option<u64>,
+    pub database: Option<String>,
+    pub status: Option<String>,
+    /// True only when SQLite actually called its progress handler.
+    pub heartbeat: bool,
 }
 #[derive(Clone)]
 pub struct Job {
     pub cancelled: Arc<AtomicBool>,
     progress: Arc<dyn Fn(Progress) + Send + Sync>,
+    database: Option<String>,
 }
 impl Job {
     pub fn new(
@@ -49,6 +56,7 @@ impl Job {
         Self {
             cancelled,
             progress: Arc::new(progress),
+            database: None,
         }
     }
     pub fn silent() -> Self {
@@ -64,11 +72,28 @@ impl Job {
         }
         Ok(())
     }
+    fn for_database(&self, name: &str) -> Self {
+        Self {
+            database: Some(name.to_owned()),
+            ..self.clone()
+        }
+    }
     fn say(&self, message: impl Into<String>) {
+        self.event(message, self.database.as_ref().map(|_| "checking"), false);
+    }
+    fn mark(&self, status: &str, message: impl Into<String>) {
+        self.event(message, Some(status), false);
+    }
+    fn event(&self, message: impl Into<String>, status: Option<&str>, heartbeat: bool) {
         (self.progress)(Progress {
             message: message.into(),
             bytes_done: None,
             bytes_total: None,
+            pages_done: None,
+            pages_total: None,
+            database: self.database.clone(),
+            status: status.map(str::to_owned),
+            heartbeat,
         });
     }
     fn copy_progress(&self, message: String, done: u64, total: u64) {
@@ -76,6 +101,23 @@ impl Job {
             message,
             bytes_done: Some(done),
             bytes_total: Some(total),
+            pages_done: None,
+            pages_total: None,
+            database: self.database.clone(),
+            status: None,
+            heartbeat: false,
+        });
+    }
+    fn page_progress(&self, message: String, done: u64, total: u64) {
+        (self.progress)(Progress {
+            message,
+            bytes_done: None,
+            bytes_total: None,
+            pages_done: Some(done),
+            pages_total: Some(total),
+            database: self.database.clone(),
+            status: None,
+            heartbeat: false,
         });
     }
 }
@@ -85,6 +127,11 @@ pub struct InspectRequest {
     pub source: PathBuf,
     pub full: bool,
     pub offline_confirmed: bool,
+    #[serde(default = "one_worker")]
+    pub workers: usize,
+}
+fn one_worker() -> usize {
+    1
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,8 +212,17 @@ fn reader(path: &Path, job: &Job, immutable: bool) -> Result<Connection> {
     )?;
     c.busy_timeout(Duration::from_secs(2))?;
     c.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
-    let cancel = job.cancelled.clone();
-    c.progress_handler(10000, Some(move || cancel.load(Ordering::Relaxed)))?;
+    let heartbeat = job.for_database(&path.file_name().unwrap_or_default().to_string_lossy());
+    let mut last = Instant::now();
+    let mut instructions = 0u64;
+    c.progress_handler(10000, Some(move || {
+        instructions = instructions.saturating_add(10000);
+        if last.elapsed() >= Duration::from_secs(5) {
+            heartbeat.event(format!("SQLite is active · approx. {} VM instructions since opening this connection", instructions), None, true);
+            last = Instant::now();
+        }
+        heartbeat.cancelled.load(Ordering::Relaxed)
+    }))?;
     Ok(c)
 }
 fn query<T>(
@@ -288,6 +344,7 @@ fn describe(db: &Connection, name: &str, root: &Path, job: &Job) -> Result<Value
             ("json_dumps_hashed", "105,106,107"),
         ] {
             if names.contains(t) {
+                job.say(format!("Counting saved session records: {t}"));
                 let counts=query(db,&format!("SELECT dump_type,count(*) FROM {t} WHERE dump_type IN ({types}) GROUP BY dump_type"),|r|Ok((r.get::<_,i64>(0)?.to_string(),r.get::<_,i64>(1)?)));
                 job.check()?;
                 report["saved_search_session_records"][t] = counts
@@ -340,6 +397,7 @@ fn describe(db: &Connection, name: &str, root: &Path, job: &Job) -> Result<Value
         report["counts"][t] = n.map(|n| json!(n)).unwrap_or(Value::Null);
     }
     if names.contains("hashes") {
+        job.say("Checking SHA-256 hash lengths");
         let n = scalar(
             db,
             "SELECT count(*) FROM hashes WHERE typeof(hash)!='blob' OR length(hash)!=32",
@@ -358,67 +416,72 @@ pub fn inspect(req: InspectRequest, job: &Job) -> Result<Value> {
     if !req.offline_confirmed {
         return Err("Confirm Hydrus is shut down for this database set.".into());
     }
-    inspect_set(&root(&req.source)?, req.full, false, job)
+    inspect_set(
+        &root(&req.source)?,
+        req.full,
+        false,
+        req.workers.clamp(1, 3),
+        job,
+    )
 }
-fn inspect_set(root: &Path, full: bool, staged: bool, job: &Job) -> Result<Value> {
+fn inspect_set(root: &Path, full: bool, staged: bool, workers: usize, job: &Job) -> Result<Value> {
+    job.say("Reading source file inventory");
     let before = inventory(root)?;
     let mut result = json!({"format":1,"mode":"offline-inspection","check":if full{"integrity_check"}else{"quick_check"},"sqlite_version":rusqlite::version(),"members":{},"source_bytes":before.values().map(|s|s.len).sum::<u64>(),"missing_required":CORE.iter().filter(|n|!before.contains_key(**n)).collect::<Vec<_>>(),"warning":WARNING});
+    job.say(format!(
+        "Found {} core database files; using {workers} concurrent checks.",
+        CORE.iter().filter(|n| before.contains_key(**n)).count()
+    ));
+    let mut queued = Vec::new();
     for name in DBS {
-        job.check()?;
-        let sidecars: Vec<_> = SIDECARS
-            .iter()
-            .map(|s| format!("{name}{s}"))
-            .filter(|n| before.contains_key(n))
-            .collect();
-        let mut row =
-            json!({"bytes":before.get(name).map(|s|s.len).unwrap_or(0),"sidecars":sidecars});
-        row["status"] = json!(if name == DBS[3] {
-            if before.contains_key(name) {
-                "deferred_rebuildable"
-            } else {
-                "missing_rebuildable"
-            }
-        } else if !before.contains_key(name) {
-            "missing"
-        } else if !sidecars.is_empty() && !staged {
-            "needs_staged_check"
+        if name == DBS[3]
+            || !before.contains_key(name)
+            || (!staged
+                && SIDECARS
+                    .iter()
+                    .any(|suffix| before.contains_key(&format!("{name}{suffix}"))))
+        {
+            result["members"][name] = inspect_member(root, &before, full, staged, name, job)?;
         } else {
-            "checking"
-        });
-        if row["status"] == "checking" {
-            job.say(format!("Checking {name}"));
-            match reader(&root.join(name), job, !staged) {
-                Ok(db) => {
-                    match integrity(&db, full) {
-                        Ok(checks) => {
-                            row["status"] = json!(if ok(&checks) {
-                                "ok"
-                            } else {
-                                "integrity_errors"
-                            });
-                            row["integrity"] = json!(checks);
-                        }
-                        Err(e) => {
-                            job.check()?;
-                            row["status"] = json!("unreadable");
-                            row["integrity"] = json!([e.to_string()]);
-                        }
-                    }
-                    match describe(&db, name, root, job) {
-                        Ok(d) => merge(&mut row, d),
-                        Err(e) => {
-                            job.check()?;
-                            row["metadata_error"] = json!(e.to_string());
-                        }
-                    }
-                }
-                Err(e) => {
-                    job.check()?;
-                    row["status"] = json!("unreadable");
-                    row["integrity"] = json!([e.to_string()]);
-                }
-            }
+            let size = before[name].len as f64 / 1073741824.0;
+            job.for_database(name)
+                .mark("queued", format!("{name}: queued ({size:.2} GiB)"));
+            queued.push(name);
         }
+    }
+    // Each worker owns a separate connection to a distinct database. Cross-file
+    // metadata and source-snapshot verification remain after all workers join.
+    let next = AtomicUsize::new(0);
+    let rows = thread::scope(|scope| -> Result<Vec<(&str, Value)>> {
+        let mut handles = Vec::new();
+        for _ in 0..workers.clamp(1, 3) {
+            let before = &before;
+            let next = &next;
+            let queued = &queued;
+            handles.push(scope.spawn(move || -> Result<Vec<(&str, Value)>> {
+                let mut rows = Vec::new();
+                loop {
+                    job.check()?;
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(name) = queued.get(i).copied() else {
+                        break;
+                    };
+                    rows.push((name, inspect_member(root, before, full, staged, name, job)?));
+                }
+                Ok(rows)
+            }));
+        }
+        let mut rows = Vec::new();
+        for handle in handles {
+            rows.extend(
+                handle
+                    .join()
+                    .map_err(|_| "Database inspection worker stopped unexpectedly")??,
+            );
+        }
+        Ok(rows)
+    })?;
+    for (name, row) in rows {
         result["members"][name] = row;
     }
     let srv = result["members"][DBS[0]]["services"]
@@ -430,8 +493,10 @@ fn inspect_set(root: &Path, full: bool, staged: bool, job: &Job) -> Result<Value
         && ["ok", "integrity_errors", "unreadable"]
             .contains(&maprow["status"].as_str().unwrap_or(""))
     {
+        let local_job = job.for_database(DBS[2]);
+        local_job.say("Counting local tag mappings (library services resolved)");
         let count_local = || -> Result<Map<String, Value>> {
-            let db = reader(&root.join(DBS[2]), job, !staged)?;
+            let db = reader(&root.join(DBS[2]), &local_job, !staged)?;
             let names = tables(&db, "main")?;
             let mut counts = Map::new();
             for s in srv {
@@ -442,7 +507,7 @@ fn inspect_set(root: &Path, full: bool, staged: bool, job: &Job) -> Result<Value
                 for state in ["current", "deleted"] {
                     let t = format!("{state}_mappings_{id}");
                     if names.contains(&t) {
-                        job.say(format!("Counting local mappings: {t}"));
+                        local_job.say(format!("Counting local mappings: {t}"));
                         let n = scalar(&db, &format!("SELECT count(*) FROM {}", ident(&t)));
                         job.check()?;
                         counts.insert(t, n.map(|n| json!(n)).unwrap_or(Value::Null));
@@ -458,11 +523,100 @@ fn inspect_set(root: &Path, full: bool, staged: bool, job: &Job) -> Result<Value
                 maprow["local_counts_error"] = json!(e.to_string());
             }
         }
+        local_job.mark(
+            maprow["status"].as_str().unwrap_or("unknown"),
+            "Local tag count pass finished",
+        );
     }
+    job.say("Verifying source database files are unchanged");
     if !staged && before != inventory(root)? {
         return Err("Source changed while inspecting. Stop Hydrus and use an offline copy.".into());
     }
     Ok(result)
+}
+fn inspect_member(
+    root: &Path,
+    before: &BTreeMap<String, Stamp>,
+    full: bool,
+    staged: bool,
+    name: &str,
+    job: &Job,
+) -> Result<Value> {
+    let job = job.for_database(name);
+    job.check()?;
+    let sidecars: Vec<_> = SIDECARS
+        .iter()
+        .map(|s| format!("{name}{s}"))
+        .filter(|n| before.contains_key(n))
+        .collect();
+    let mut row = json!({"bytes":before.get(name).map(|s|s.len).unwrap_or(0),"sidecars":sidecars});
+    row["status"] = json!(if name == DBS[3] {
+        if before.contains_key(name) {
+            "deferred_rebuildable"
+        } else {
+            "missing_rebuildable"
+        }
+    } else if !before.contains_key(name) {
+        "missing"
+    } else if !sidecars.is_empty() && !staged {
+        "needs_staged_check"
+    } else {
+        "checking"
+    });
+    if row["status"] == "checking" {
+        job.say(format!(
+            "{} · {} check",
+            name,
+            if full {
+                "Full integrity"
+            } else {
+                "Quick integrity"
+            }
+        ));
+        match reader(&root.join(name), &job, !staged) {
+            Ok(db) => {
+                match integrity(&db, full) {
+                    Ok(checks) => {
+                        row["status"] = json!(if ok(&checks) {
+                            "ok"
+                        } else {
+                            "integrity_errors"
+                        });
+                        row["integrity"] = json!(checks);
+                    }
+                    Err(e) => {
+                        job.check()?;
+                        row["status"] = json!("unreadable");
+                        row["integrity"] = json!([e.to_string()]);
+                    }
+                }
+                job.say(format!("Reading metadata and table counts: {name}"));
+                match describe(&db, name, root, &job) {
+                    Ok(d) => merge(&mut row, d),
+                    Err(e) => {
+                        job.check()?;
+                        row["metadata_error"] = json!(e.to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                job.check()?;
+                row["status"] = json!("unreadable");
+                row["integrity"] = json!([e.to_string()]);
+            }
+        }
+    }
+    job.mark(
+        row["status"].as_str().unwrap_or("unknown"),
+        format!(
+            "{name}: {}",
+            row["status"]
+                .as_str()
+                .unwrap_or("unknown")
+                .replace('_', " ")
+        ),
+    );
+    Ok(row)
 }
 fn attach(db: &Connection, path: &Path, alias: &str, immutable: bool) -> Result<()> {
     db.execute(
@@ -823,19 +977,26 @@ fn backup(src: &Path, dst: &Path, job: &Job) -> Result<()> {
     OpenOptions::new().write(true).create_new(true).open(dst)?;
     let mut dest = Connection::open(dst)?;
     let backup = rusqlite::backup::Backup::new(&db, &mut dest)?;
+    let mut last = Instant::now() - Duration::from_secs(1);
     loop {
         job.check()?;
-        match backup.step(4096)? {
-            rusqlite::backup::StepResult::Done => break,
-            _ => thread::sleep(Duration::from_millis(10)),
-        }
+        let done = matches!(backup.step(4096)?, rusqlite::backup::StepResult::Done);
         let p = backup.progress();
-        job.say(format!(
-            "Backing up {}: {} / {} pages",
-            src.file_name().unwrap_or_default().to_string_lossy(),
-            p.pagecount - p.remaining,
-            p.pagecount
-        ));
+        if done || last.elapsed() >= Duration::from_millis(500) {
+            job.page_progress(
+                format!(
+                    "Backing up {}",
+                    src.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                (p.pagecount - p.remaining).max(0) as u64,
+                p.pagecount.max(0) as u64,
+            );
+            last = Instant::now();
+        }
+        if done {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
@@ -888,7 +1049,10 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
     write_report(&report_path, &report)?;
     let result = (|| -> Result<()> {
         for n in &staged_names {
-            copy_member(&source.join(n), &stage.join(n), job)?;
+            let copy_job = job.for_database(n);
+            copy_job.mark("copying", format!("Staging {n}"));
+            copy_member(&source.join(n), &stage.join(n), &copy_job)?;
+            copy_job.mark("staged", format!("Staged {n}"));
         }
         if before != inventory(&source)? {
             return Err(
@@ -897,10 +1061,12 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
         }
         report["status"] = json!("staged");
         write_report(&report_path, &report)?;
-        let diag = inspect_set(&stage, true, true, job)?;
+        let diag = inspect_set(&stage, true, true, 1, job)?;
         report["staged_inspection"] = diag;
         for name in CORE {
             job.check()?;
+            let job = job.for_database(name);
+            job.mark("checking", format!("Recovering {name}"));
             let mut row =
                 json!({"source_status":report["staged_inspection"]["members"][name]["status"]});
             let (src, dst) = (stage.join(name), candidate.join(name));
@@ -911,7 +1077,7 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
                     if row["source_status"] == "ok" {
                         row["method"] = json!("backup");
                         job.say(format!("Backing up intact {name}"));
-                        backup(&src, &dst, job)?;
+                        backup(&src, &dst, &job)?;
                     } else {
                         row["method"] = json!("sqlite_recover");
                         job.say(format!("Salvaging damaged {name}; may take a long time"));
@@ -920,10 +1086,11 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
                             &dst,
                             &output.join(format!("{name}.recovery.log")),
                             sqlite_tool,
-                            job,
+                            &job,
                         )?;
                     }
-                    let db = reader(&dst, job, true)?;
+                    let db = reader(&dst, &job, true)?;
+                    job.say(format!("Validating candidate: {name}"));
                     let checks = integrity(&db, true)?;
                     row["status"] = json!(if ok(&checks) {
                         "sqlite_ok"
@@ -931,7 +1098,7 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
                         "integrity_errors"
                     });
                     row["integrity"] = json!(checks);
-                    match describe(&db, name, &source, job) {
+                    match describe(&db, name, &source, &job) {
                         Ok(v) => row["metadata"] = v,
                         Err(e) => {
                             job.check()?;
@@ -946,6 +1113,10 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
                     row["error"] = json!(e.to_string());
                 }
             }
+            job.mark(
+                row["status"].as_str().unwrap_or("unknown"),
+                format!("{name}: candidate step finished"),
+            );
             report["files"][name] = row;
             write_report(&report_path, &report)?;
         }

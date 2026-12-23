@@ -11,7 +11,7 @@ The [releases page](https://github.com/CuddleBear92/Hydrus-Database-Processor/re
 ## Choose the appropriate route
 
 1. **If Hydrus runs:** use the Live Client API tab. Enable Hydrus's local Client API and create an access key with the needed permissions. The preview queries API/version, services, database counts where permitted, currently open page structure, and a small sample of file metadata. Only GET requests to localhost; the key is never logged or saved. Permission errors are shown as unavailable, not as zero. Saved session history and favorite search definitions are not exposed by these API endpoints.
-2. **If Hydrus does not run:** fully close Hydrus, keep your original archive/backup untouched and select its extracted database directory. Inspect reads the SQLite databases without creating journals. Sidecars are listed; files with sidecars need a staged check to include uncheckpointed data. Choose quick or full check.
+2. **If Hydrus does not run:** fully close Hydrus, keep your original archive/backup untouched and select its extracted database directory. Inspect reads the SQLite databases without creating journals. Sidecars are listed; files with sidecars need a staged check to include uncheckpointed data. Choose quick or full check and one to three concurrent database checks. Two is a reasonable SSD starting point; one avoids competing reads on an HDD. Independent files use separate read-only connections, but a single large integrity check remains bound by SQLite and storage. The live log and per-file statuses report measured activity and elapsed time rather than inventing a percentage.
 3. **Recover:** choose a **new** output folder outside the source, preferably a healthy different drive. The program snapshots the three core database members and their SQLite journal/WAL/SHM sidecars into `staged/` before opening them for recovery. The original four files are not modified. It estimates free space before copying; actual recovery/export size may be higher. It stops if the source changes during the copy.
 4. **Review:** `candidate/` contains backups of readable core files and SQLite salvage attempts for damaged members. `report.json` records which operations passed, failed, or remain unknown. The candidate is always marked as requiring Hydrus validation. Errors and partial candidate files stay separate.
 
@@ -52,7 +52,7 @@ npm run tauri -- dev
 The optional standalone `hydrus-recovery` CLI returns JSON on stdout and progress on stderr. Build with `cargo build --release -p hydrus-recovery`. Set `HYDRUS_SQLITE_TOOL` to the extracted official SQLite recovery executable for the recover command.
 
 ```sh
-hydrus-recovery inspect "/path/to/db" --offline-confirmed --full
+hydrus-recovery inspect "/path/to/db" --offline-confirmed --full --workers 2
 hydrus-recovery recover "/path/to/db" "/path/to/new-output" --offline-confirmed
 hydrus-recovery api --key-stdin --port 45869
 ```

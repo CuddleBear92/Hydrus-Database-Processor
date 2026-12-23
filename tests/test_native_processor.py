@@ -23,7 +23,7 @@ class Native:
         return data
     @classmethod
     def inspect(cls,source,offline_confirmed=False,**kw):
-        return cls.call("inspect",source,*(["--offline-confirmed"] if offline_confirmed else []))
+        return cls.call("inspect",source,"--workers",kw.get("workers",1),*(["--offline-confirmed"] if offline_confirmed else []))
     @classmethod
     def recover(cls,source,output,offline_confirmed=False,**kw):
         return cls.call("recover",source,output,*(["--offline-confirmed"] if offline_confirmed else []))
@@ -90,6 +90,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result["members"][p.DBS[1]]["counts"]["hashes"],1)
         self.assertEqual(result["members"][p.DBS[3]]["status"],"deferred_rebuildable")
         self.assertEqual(result["members"][p.DBS[0]]["saved_search_session_records"]["json_dumps"]["81"],1)
+        for workers in (2,3):
+            self.assertEqual(result,p.inspect(self.source,offline_confirmed=True,workers=workers))
         self.assertEqual(before,digests(self.source))
         with self.assertRaises(ValueError): p.inspect(self.source)
         with self.assertRaises(ValueError): p.recover(self.source,self.source/"child",offline_confirmed=True)
@@ -135,7 +137,7 @@ class RecoveryTests(unittest.TestCase):
             frozen=self.root/"wal snapshot";shutil.copytree(self.source,frozen)
         finally: db.close()
         before=digests(frozen)
-        d=p.inspect(frozen,offline_confirmed=True)
+        d=p.inspect(frozen,offline_confirmed=True,workers=3)
         self.assertEqual(d["members"][p.DBS[1]]["status"],"needs_staged_check")
         r=p.recover(frozen,self.root/"wal out",offline_confirmed=True)
         self.assertEqual(r["data_exports"]["sha256"]["rows"],2)

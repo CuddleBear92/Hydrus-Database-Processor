@@ -64,7 +64,8 @@ fn cancelled_inspection_and_recovery_leave_source_untouched() {
         InspectRequest {
             source: source.clone(),
             full: true,
-            offline_confirmed: true
+            offline_confirmed: true,
+            workers: 3,
         },
         &job
     )
@@ -86,4 +87,92 @@ fn cancelled_inspection_and_recovery_leave_source_untouched() {
         .next()
         .is_none());
     assert_eq!(before, fs::read(source.join("client.db")).unwrap());
+}
+
+#[test]
+fn parallel_inspection_uses_independent_workers_and_same_report() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+    let (_temp, source) = fixture();
+    let before: Vec<_> = ["client.db", "client.master.db", "client.mappings.db"]
+        .iter()
+        .map(|n| fs::read(source.join(n)).unwrap())
+        .collect();
+    let serial = inspect(
+        InspectRequest {
+            source: source.clone(),
+            full: false,
+            offline_confirmed: true,
+            workers: 1,
+        },
+        &Job::silent(),
+    )
+    .unwrap();
+    // Hold workers at their first actual check event. All three must arrive
+    // independently before they proceed; the timeout prevents a hanging test.
+    let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let events = gate.clone();
+    let peak = Arc::new(AtomicBool::new(false));
+    let peak_seen = peak.clone();
+    let job = Job::new(Arc::new(AtomicBool::new(false)), move |p| {
+        if p.status.as_deref() == Some("checking") && p.message.contains("Quick integrity check") {
+            let (lock, cv) = &*events;
+            let mut count = lock.lock().unwrap();
+            *count += 1;
+            if *count == 3 {
+                peak_seen.store(true, Ordering::SeqCst);
+                cv.notify_all();
+            } else {
+                drop(
+                    cv.wait_timeout_while(count, Duration::from_secs(4), |c| *c < 3)
+                        .unwrap(),
+                );
+            }
+        }
+    });
+    let parallel = inspect(
+        InspectRequest {
+            source: source.clone(),
+            full: false,
+            offline_confirmed: true,
+            workers: 3,
+        },
+        &job,
+    )
+    .unwrap();
+    assert!(
+        peak.load(Ordering::SeqCst),
+        "three independent checks must start"
+    );
+    assert_eq!(serial, parallel);
+    for (i, n) in ["client.db", "client.master.db", "client.mappings.db"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(before[i], fs::read(source.join(n)).unwrap());
+    }
+}
+
+#[test]
+fn offline_inspection_worker_cancel_preserves_source() {
+    let (_temp, source) = fixture();
+    let contents = fs::read(source.join("client.master.db")).unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancel = flag.clone();
+    let job = Job::new(flag, move |p| {
+        if p.status.as_deref() == Some("checking") && p.database.is_some() {
+            cancel.store(true, Ordering::SeqCst)
+        }
+    });
+    assert!(inspect(
+        InspectRequest {
+            source: source.clone(),
+            full: true,
+            offline_confirmed: true,
+            workers: 3
+        },
+        &job
+    )
+    .is_err());
+    assert_eq!(contents, fs::read(source.join("client.master.db")).unwrap());
 }
