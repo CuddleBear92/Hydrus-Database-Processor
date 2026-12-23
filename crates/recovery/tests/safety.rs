@@ -67,6 +67,8 @@ fn cancelled_inspection_and_recovery_leave_source_untouched() {
             full: true,
             offline_confirmed: true,
             workers: 3,
+            parallel_tables: false,
+            cache_mib: 512,
         },
         &job
     )
@@ -106,6 +108,8 @@ fn parallel_inspection_uses_independent_workers_and_same_report() {
             full: false,
             offline_confirmed: true,
             workers: 1,
+            parallel_tables: false,
+            cache_mib: 512,
         },
         &Job::silent(),
     )
@@ -138,6 +142,8 @@ fn parallel_inspection_uses_independent_workers_and_same_report() {
             full: false,
             offline_confirmed: true,
             workers: 3,
+            parallel_tables: false,
+            cache_mib: 512,
         },
         &job,
     )
@@ -171,7 +177,9 @@ fn offline_inspection_worker_cancel_preserves_source() {
             source: source.clone(),
             full: true,
             offline_confirmed: true,
-            workers: 3
+            workers: 3,
+            parallel_tables: false,
+            cache_mib: 512
         },
         &job
     )
@@ -197,4 +205,183 @@ fn force_low_space_never_overrides_source_protection() {
     assert!(result.is_err());
     assert!(!source.join("forbidden").exists());
     assert_eq!(fs::read(source.join("client.db")).unwrap(), before);
+}
+
+#[test]
+fn parallel_table_workers_check_separate_tables_and_keep_source_bytes() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+    let (_temp, source) = fixture();
+    let db_path = source.join("client.mappings.db");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE mappings_a(tag_id,hash_id,PRIMARY KEY(tag_id,hash_id)) WITHOUT ROWID;
+        CREATE INDEX mappings_a_hash ON mappings_a(hash_id);
+        INSERT INTO mappings_a VALUES(1,2),(1,3),(2,1);
+        CREATE TABLE mappings_b(id PRIMARY KEY,val); INSERT INTO mappings_b VALUES(1,2);
+        CREATE TABLE [quote table](val UNIQUE); INSERT INTO [quote table] VALUES(1);",
+    )
+    .unwrap();
+    drop(db);
+    let before = fs::read(&db_path).unwrap();
+    let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let events = gate.clone();
+    let concurrent = Arc::new(AtomicBool::new(false));
+    let seen = concurrent.clone();
+    let job = Job::new(Arc::new(AtomicBool::new(false)), move |p| {
+        if p.database.as_deref() == Some("client.mappings.db")
+            && p.message.contains("Checking table and indexes:")
+        {
+            let (lock, cv) = &*events;
+            let mut n = lock.lock().unwrap();
+            *n += 1;
+            if *n >= 2 {
+                seen.store(true, Ordering::SeqCst);
+                cv.notify_all();
+            } else {
+                drop(
+                    cv.wait_timeout_while(n, Duration::from_secs(4), |n| *n < 2)
+                        .unwrap(),
+                );
+            }
+        }
+    });
+    let report = inspect(
+        InspectRequest {
+            source: source.clone(),
+            full: true,
+            offline_confirmed: true,
+            workers: 2,
+            parallel_tables: true,
+            cache_mib: 128,
+        },
+        &job,
+    )
+    .unwrap();
+    assert!(concurrent.load(Ordering::SeqCst));
+    assert_eq!(report["check"], "parallel_integrity_check");
+    assert_eq!(report["members"]["client.mappings.db"]["status"], "ok");
+    assert_eq!(
+        report["members"]["client.mappings.db"]["integrity"],
+        serde_json::json!(["ok"])
+    );
+    assert_eq!(fs::read(db_path).unwrap(), before);
+}
+
+#[test]
+fn parallel_checks_detect_index_content_errors_missed_by_quick_check() {
+    let (_temp, source) = fixture();
+    let db_path = source.join("client.mappings.db");
+    let db = Connection::open(&db_path).unwrap();
+    // The index retains its original bytes, but its definition points at a
+    // different column. Pages and ordering are valid; index contents are not.
+    db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY,a INTEGER,b INTEGER);
+        INSERT INTO t VALUES(1,11,111),(2,22,222); CREATE INDEX idx ON t(a);
+        PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql='CREATE INDEX idx ON t(b)' WHERE name='idx'; PRAGMA writable_schema=OFF;").unwrap();
+    drop(db);
+    let before = fs::read(&db_path).unwrap();
+    let run = |full, parallel_tables| {
+        inspect(
+            InspectRequest {
+                source: source.clone(),
+                full,
+                offline_confirmed: true,
+                workers: 4,
+                parallel_tables,
+                cache_mib: 128,
+            },
+            &Job::silent(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        run(false, false)["members"]["client.mappings.db"]["status"],
+        "ok"
+    );
+    assert_eq!(
+        run(true, false)["members"]["client.mappings.db"]["status"],
+        "integrity_errors"
+    );
+    let report = run(true, true);
+    assert_eq!(
+        report["members"]["client.mappings.db"]["status"],
+        "integrity_errors"
+    );
+    assert!(report["members"]["client.mappings.db"]["integrity"]
+        .to_string()
+        .contains("missing from index"));
+    assert_eq!(fs::read(db_path).unwrap(), before);
+}
+
+#[test]
+fn parallel_checks_stop_safely_on_cancelled_table_work() {
+    let (_temp, source) = fixture();
+    let db_path = source.join("client.db");
+    let before = fs::read(&db_path).unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancel = flag.clone();
+    let job = Job::new(flag, move |p| {
+        if p.message.contains("Checking table and indexes:") {
+            cancel.store(true, Ordering::SeqCst)
+        }
+    });
+    assert!(inspect(
+        InspectRequest {
+            source,
+            full: true,
+            offline_confirmed: true,
+            workers: 4,
+            parallel_tables: true,
+            cache_mib: 128
+        },
+        &job
+    )
+    .is_err());
+    assert_eq!(fs::read(db_path).unwrap(), before);
+}
+
+#[test]
+fn global_quick_check_rejects_cross_table_page_reuse() {
+    let (_temp, source) = fixture();
+    let path = source.join("client.mappings.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE x(a); CREATE TABLE y(a);
+        INSERT INTO x VALUES(1); INSERT INTO y VALUES(2);
+        PRAGMA writable_schema=ON;
+        UPDATE sqlite_schema SET rootpage=(SELECT rootpage FROM sqlite_schema WHERE name='y') WHERE name='x';
+        PRAGMA writable_schema=OFF;").unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    let db =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    for table in ["x", "y"] {
+        assert_eq!(
+            db.query_row(
+                "SELECT integrity_check FROM pragma_integrity_check(?1)",
+                [table],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "ok"
+        );
+    }
+    drop(db);
+    let report = inspect(
+        InspectRequest {
+            source,
+            full: true,
+            offline_confirmed: true,
+            workers: 4,
+            parallel_tables: true,
+            cache_mib: 128,
+        },
+        &Job::silent(),
+    )
+    .unwrap();
+    let row = &report["members"]["client.mappings.db"];
+    assert_eq!(row["status"], "integrity_errors");
+    assert!(row["integrity"]
+        .to_string()
+        .contains("Whole-file quick check"));
+    assert_eq!(fs::read(path).unwrap(), before);
 }

@@ -227,9 +227,16 @@ fn open_log_folder(log: State<'_, OperationLog>) -> Result<(), String> {
 #[tauri::command]
 async fn inspect(app: tauri::AppHandle, request: InspectRequest) -> Result<Value, String> {
     let detail = format!(
-        "{} integrity check | workers {}",
-        if request.full { "full" } else { "quick" },
-        request.workers
+        "{} integrity check | workers {} | SQLite cache budget {} MiB",
+        if request.parallel_tables {
+            "parallel table"
+        } else if request.full {
+            "full"
+        } else {
+            "quick"
+        },
+        request.workers,
+        request.cache_mib
     );
     task(app, "Offline inspection", detail, move |job| {
         hydrus_recovery::inspect(request, &job)

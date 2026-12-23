@@ -21,7 +21,7 @@ const labels:Record<string,string> = {
   known_checks_passed:"Known reference checks passed", issues:"Reference issues", unknown:"Unknown", connected:"Connected", unavailable:"Unavailable", access_unavailable:"API access unavailable",
   readable_rows_exported:"Readable rows exported", incomplete:"Incomplete", interrupted_or_failed:"Interrupted or failed"
 };
-function statusLabel(s?:string,check?:string){if(s==="ok"&&check==="quick_check")return "Quick check passed";if(s==="ok"&&check==="integrity_check")return "Full check passed";return labels[s??""]??s?.replaceAll("_"," ")??"Unknown";}
+function statusLabel(s?:string,check?:string){if(s==="ok"&&check==="quick_check")return "Quick check passed";if(s==="ok"&&check==="integrity_check")return "Full check passed";if(s==="ok"&&check==="parallel_integrity_check")return "Parallel checks passed";return labels[s??""]??s?.replaceAll("_"," ")??"Unknown";}
 function tone(s?:string){return ["ok","sqlite_ok","known_checks_passed","connected","readable_rows_exported"].includes(s??"")?"ok":["failed","unreadable","integrity_errors","issues","missing","incomplete","access_unavailable","unavailable","interrupted_or_failed"].includes(s??"")?"err":"warn";}
 function bytes(n?:number){if(n==null)return "Unknown";if(n<1024)return n+" B";const u=["KiB","MiB","GiB","TiB"];let v=n/1024,i=0;while(v>=1024&&i<u.length-1){v/=1024;i++;}return v.toLocaleString(undefined,{maximumFractionDigits:1})+" "+u[i];}
 const names:Record<string,string>={"client.db":"Library, services and saved sessions","client.master.db":"SHA-256 hashes and tag definitions","client.mappings.db":"Local tag associations","client.caches.db":"Rebuildable cache"};
@@ -71,6 +71,7 @@ function App(){
  const [status,setStatus]=useState("");
  const [operationCheck,setOperationCheck]=useState<string|undefined>();
  const [workers,setWorkers]=useState(2);
+ const [parallelTables,setParallelTables]=useState(false),[tableWorkers,setTableWorkers]=useState(4),[cacheMib,setCacheMib]=useState(512);
  const [forceSpace,setForceSpace]=useState(false);
  const [logError,setLogError]=useState("");
  const [version,setVersion]=useState(0),[update,setUpdate]=useState<Update|null>(null),[checkingUpdate,setCheckingUpdate]=useState(false),[installing,setInstalling]=useState(false),[showUpdates,setShowUpdates]=useState(false),[updateMessage,setUpdateMessage]=useState(""),[installedNotes,setInstalledNotes]=useState("");
@@ -129,7 +130,7 @@ function App(){
  }
  async function run(command:string,params:Record<string,unknown>){
   if(installing)return;
-  setOperationCheck(command==="inspect"?(full?"integrity_check":"quick_check"):undefined);
+  setOperationCheck(command==="inspect"?(full?(parallelTables?"parallel_integrity_check":"integrity_check"):"quick_check"):undefined);
   setBusy(true);setError("");setStatus("");setReport(null);setSteps({});setLog([]);followLog.current=true;
   const start=Date.now();setStarted(start);setNow(start);record({message:"Preparing…"});setConfirm(false);
   try{const r=await invoke<Report>(command,params);setReport(r);record({message:"Complete · Review results"});}
@@ -142,7 +143,7 @@ function App(){
   catch(e){setError(String(e))}
  }
  const canOffline=source.trim()!==""&&offline&&!busy&&!installing;
- const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers}});
+ const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers:full&&parallelTables?tableWorkers:workers,parallelTables:full&&parallelTables,cacheMib}});
  const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports,allowLowSpace:forceSpace}});
  const checkApi=()=>{const k=key;setKey("");void run("api_inspect",{port:Number(port),key:k});};
  const estimated=report?.mode==="offline-inspection"&&report.members?(report.staged_core_bytes??Object.entries(report.members).filter(([n])=>n!=="client.caches.db").reduce((a,[,v])=>a+(v.bytes??0),0))*3:undefined;
@@ -183,7 +184,8 @@ function App(){
      <label>Source database directory</label><div className="row"><input value={source} onChange={e=>{setSource(e.target.value);setReport(null);setOffline(false)}} placeholder="Select the folder containing client.db" disabled={busy||installing}/><button className="btn" onClick={()=>browse("source")} disabled={busy||installing}>Browse…</button></div>
      <label className="check"><input type="checkbox" checked={offline} onChange={e=>setOffline(e.target.checked)} disabled={busy||installing}/> Hydrus is completely shut down for this database set.</label>
      <label className="check"><input type="checkbox" checked={full} onChange={e=>setFull(e.target.checked)} disabled={busy||installing}/> Full integrity check (slower on large databases)</label>
-     <div className="row"><label htmlFor="workers">Concurrent database checks</label><select id="workers" value={workers} onChange={e=>setWorkers(Number(e.target.value))} disabled={busy||installing}><option value={1}>1 · HDD / low load</option><option value={2}>2 · Balanced SSD</option><option value={3}>3 · Fast SSD</option></select></div><p className="muted small">Runs independent files concurrently; a single SQLite integrity check is not split across cores. Three checks can be slower on a busy disk.</p>
+     {full&&<label className="check"><input type="checkbox" checked={parallelTables} onChange={e=>setParallelTables(e.target.checked)} disabled={busy||installing}/> Parallel table integrity mode (experimental)</label>}
+     {full&&parallelTables?<><div className="row"><label htmlFor="table-workers">Table workers</label><select id="table-workers" value={tableWorkers} onChange={e=>setTableWorkers(Number(e.target.value))} disabled={busy||installing}><option value={2}>2</option><option value={4}>4</option><option value={8}>8</option></select><label htmlFor="cache-mib">SQLite cache budget</label><select id="cache-mib" value={cacheMib} onChange={e=>setCacheMib(Number(e.target.value))} disabled={busy||installing}>{[128,256,512,1024,2048,4096].map(m=><option key={m} value={m}>{m} MiB</option>)}</select></div><p className="muted small">One database file at a time: whole-file quick check, then individual table and index checks concurrently. This is not SQLite's native full check. Speed depends on table sizes, disk and available memory. OS cache is additional.</p></>:<><div className="row"><label htmlFor="workers">Concurrent database checks</label><select id="workers" value={workers} onChange={e=>setWorkers(Number(e.target.value))} disabled={busy||installing}><option value={1}>1 · HDD / low load</option><option value={2}>2 · Balanced SSD</option><option value={3}>3 · Fast SSD</option></select></div><p className="muted small">Runs independent files concurrently; a single SQLite integrity check is not split across cores. Three checks can be slower on a busy disk.</p></>}
      <div><button className="btn primary" disabled={!canOffline} onClick={inspect}>Inspect read-only</button></div>
      <p className="muted small">No source writes, upgrades, cache rebuilding or media movement. Files with journals or WAL need a separate staged check.</p>
     </section>

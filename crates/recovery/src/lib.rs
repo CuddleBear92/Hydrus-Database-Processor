@@ -47,6 +47,7 @@ pub struct Job {
     pub cancelled: Arc<AtomicBool>,
     progress: Arc<dyn Fn(Progress) + Send + Sync>,
     database: Option<String>,
+    worker: Option<usize>,
 }
 impl Job {
     pub fn new(
@@ -57,6 +58,7 @@ impl Job {
             cancelled,
             progress: Arc::new(progress),
             database: None,
+            worker: None,
         }
     }
     pub fn silent() -> Self {
@@ -85,8 +87,12 @@ impl Job {
         self.event(message, Some(status), false);
     }
     fn event(&self, message: impl Into<String>, status: Option<&str>, heartbeat: bool) {
+        let message = message.into();
+        let message = self
+            .worker
+            .map_or_else(|| message.clone(), |n| format!("Worker {n} · {message}"));
         (self.progress)(Progress {
-            message: message.into(),
+            message,
             bytes_done: None,
             bytes_total: None,
             pages_done: None,
@@ -129,6 +135,18 @@ pub struct InspectRequest {
     pub offline_confirmed: bool,
     #[serde(default = "one_worker")]
     pub workers: usize,
+    #[serde(default)]
+    pub parallel_tables: bool,
+    #[serde(default = "default_cache_mib")]
+    pub cache_mib: usize,
+}
+fn default_cache_mib() -> usize {
+    512
+}
+#[derive(Clone, Copy)]
+struct ParallelCheck {
+    workers: usize,
+    cache_mib: usize,
 }
 fn one_worker() -> usize {
     1
@@ -286,6 +304,107 @@ fn integrity(db: &Connection, full: bool) -> Result<Vec<String>> {
         |r| r.get(0),
     )
 }
+/// A whole-file quick check covers page allocation and freelist structure.
+/// Individual table checks add index/constraint checks on independent read-only
+/// connections. Keep this report distinct from SQLite's native full check.
+fn parallel_integrity(
+    path: &Path,
+    db: &Connection,
+    options: ParallelCheck,
+    job: &Job,
+) -> Result<Vec<String>> {
+    let cache_kib = (options.cache_mib * 1024 / (options.workers + 1)) as i64;
+    db.pragma_update(None, "cache_size", -cache_kib)?;
+    job.say("Parallel integrity · whole-file quick check");
+    let quick = integrity(db, false)?;
+    job.check()?;
+    if !ok(&quick) {
+        return Ok(quick
+            .into_iter()
+            .map(|s| format!("Whole-file quick check: {s}"))
+            .collect());
+    }
+    let names: Vec<_> = tables(db, "main")?.into_iter().collect();
+    let total = names.len();
+    let workers = options.workers.min(total);
+    job.say(format!("Whole-file quick check passed; {total} tables, {workers} parallel workers, {} MiB SQLite page-cache budget.", options.cache_mib));
+    let next = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+    let errors = thread::scope(|scope| -> Result<Vec<String>> {
+        let mut handles = Vec::new();
+        for worker in 1..=workers {
+            let names = &names;
+            let next = &next;
+            let completed = &completed;
+            handles.push(scope.spawn(move || -> Result<Vec<String>> {
+                let worker_job = Job {
+                    worker: Some(worker),
+                    ..job.clone()
+                };
+                let conn = reader(path, &worker_job, true)?;
+                conn.pragma_update(None, "cache_size", -cache_kib)?;
+                let mut errors = Vec::new();
+                loop {
+                    job.check()?;
+                    let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    worker_job.say(format!("Checking table and indexes: {name}"));
+                    // Bound table names as values, never interpolate an untrusted schema.
+                    let result = (|| -> Result<Vec<String>> {
+                        let mut stmt =
+                            conn.prepare("SELECT integrity_check FROM pragma_integrity_check(?1)")?;
+                        let rows = stmt
+                            .query_map([name], |r| r.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        Ok(rows)
+                    })();
+                    job.check()?;
+                    match result {
+                        Ok(rows) if ok(&rows) => {}
+                        Ok(rows) => {
+                            if rows.iter().all(|r| r == "ok") && errors.len() < 50 {
+                                errors.push(format!("{name}: invalid integrity result"));
+                            }
+                            for error in rows
+                                .into_iter()
+                                .filter(|s| s != "ok")
+                                .take(50usize.saturating_sub(errors.len()))
+                            {
+                                errors.push(format!("{name}: {error}"));
+                            }
+                        }
+                        Err(e) => {
+                            if errors.len() < 50 {
+                                errors.push(format!("{name}: {e}"));
+                            }
+                        }
+                    }
+                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    worker_job.say(format!("Table checks finished {done}/{total}: {name}"));
+                }
+                Ok(errors)
+            }));
+        }
+        let mut errors = Vec::new();
+        for handle in handles {
+            let rows = handle
+                .join()
+                .map_err(|_| "Table inspection worker stopped unexpectedly")??;
+            errors.extend(rows.into_iter().take(50usize.saturating_sub(errors.len())));
+        }
+        Ok(errors)
+    })?;
+    job.check()?;
+    if completed.load(Ordering::Relaxed) != total {
+        return Err("Not all table integrity checks completed.".into());
+    }
+    Ok(if errors.is_empty() {
+        vec!["ok".into()]
+    } else {
+        errors
+    })
+}
 fn ok(checks: &[String]) -> bool {
     checks.len() == 1 && checks[0] == "ok"
 }
@@ -435,15 +554,34 @@ pub fn inspect(req: InspectRequest, job: &Job) -> Result<Value> {
     if !req.offline_confirmed {
         return Err("Confirm Hydrus is shut down for this database set.".into());
     }
+    if req.parallel_tables && !req.full {
+        return Err("Parallel integrity mode requires a full-check selection.".into());
+    }
+    let parallel = req.parallel_tables.then_some(ParallelCheck {
+        workers: req.workers.clamp(2, 8),
+        cache_mib: req.cache_mib.clamp(128, 4096),
+    });
     inspect_set(
         &root(&req.source)?,
         req.full,
         false,
-        req.workers.clamp(1, 3),
+        if parallel.is_some() {
+            1
+        } else {
+            req.workers.clamp(1, 3)
+        },
+        parallel,
         job,
     )
 }
-fn inspect_set(root: &Path, full: bool, staged: bool, workers: usize, job: &Job) -> Result<Value> {
+fn inspect_set(
+    root: &Path,
+    full: bool,
+    staged: bool,
+    workers: usize,
+    parallel: Option<ParallelCheck>,
+    job: &Job,
+) -> Result<Value> {
     job.say("Reading source file inventory");
     let before = inventory(root)?;
     let staged_core_bytes: u64 = before
@@ -451,9 +589,13 @@ fn inspect_set(root: &Path, full: bool, staged: bool, workers: usize, job: &Job)
         .filter(|(n, _)| core_member(n))
         .map(|(_, s)| s.len)
         .sum();
-    let mut result = json!({"staged_core_bytes":staged_core_bytes,"format":1,"mode":"offline-inspection","check":if full{"integrity_check"}else{"quick_check"},"sqlite_version":rusqlite::version(),"members":{},"source_bytes":before.values().map(|s|s.len).sum::<u64>(),"missing_required":CORE.iter().filter(|n|!before.contains_key(**n)).collect::<Vec<_>>(),"warning":WARNING});
+    let mut result = json!({"staged_core_bytes":staged_core_bytes,"format":1,"mode":"offline-inspection","check":if parallel.is_some(){"parallel_integrity_check"}else if full{"integrity_check"}else{"quick_check"},"sqlite_version":rusqlite::version(),"members":{},"source_bytes":before.values().map(|s|s.len).sum::<u64>(),"missing_required":CORE.iter().filter(|n|!before.contains_key(**n)).collect::<Vec<_>>(),"warning":WARNING});
+    if let Some(p) = parallel {
+        result["parallel_workers"] = json!(p.workers);
+        result["sqlite_cache_mib"] = json!(p.cache_mib);
+    }
     job.say(format!(
-        "Found {} core database files; using {workers} concurrent checks.",
+        "Found {} core database files; using {workers} concurrent file checks.",
         CORE.iter().filter(|n| before.contains_key(**n)).count()
     ));
     let mut queued = Vec::new();
@@ -465,7 +607,8 @@ fn inspect_set(root: &Path, full: bool, staged: bool, workers: usize, job: &Job)
                     .iter()
                     .any(|suffix| before.contains_key(&format!("{name}{suffix}"))))
         {
-            result["members"][name] = inspect_member(root, &before, full, staged, name, job)?;
+            result["members"][name] =
+                inspect_member(root, &before, full, staged, name, parallel, job)?;
         } else {
             let size = human_size(before[name].len);
             job.for_database(name)
@@ -490,7 +633,10 @@ fn inspect_set(root: &Path, full: bool, staged: bool, workers: usize, job: &Job)
                     let Some(name) = queued.get(i).copied() else {
                         break;
                     };
-                    rows.push((name, inspect_member(root, before, full, staged, name, job)?));
+                    rows.push((
+                        name,
+                        inspect_member(root, before, full, staged, name, parallel, job)?,
+                    ));
                 }
                 Ok(rows)
             }));
@@ -564,6 +710,7 @@ fn inspect_member(
     full: bool,
     staged: bool,
     name: &str,
+    parallel: Option<ParallelCheck>,
     job: &Job,
 ) -> Result<Value> {
     let job = job.for_database(name);
@@ -591,7 +738,9 @@ fn inspect_member(
         job.say(format!(
             "{} · {} check",
             name,
-            if full {
+            if parallel.is_some() {
+                "Parallel integrity"
+            } else if full {
                 "Full integrity"
             } else {
                 "Quick integrity"
@@ -599,7 +748,12 @@ fn inspect_member(
         ));
         match reader(&root.join(name), &job, !staged) {
             Ok(db) => {
-                match integrity(&db, full) {
+                let checks = if let Some(options) = parallel {
+                    parallel_integrity(&root.join(name), &db, options, &job)
+                } else {
+                    integrity(&db, full)
+                };
+                match checks {
                     Ok(checks) => {
                         row["status"] = json!(if ok(&checks) {
                             "ok"
@@ -1088,7 +1242,7 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
         }
         report["status"] = json!("staged");
         write_report(&report_path, &report)?;
-        let diag = inspect_set(&stage, true, true, 1, job)?;
+        let diag = inspect_set(&stage, true, true, 1, None, job)?;
         report["staged_inspection"] = diag;
         for name in CORE {
             job.check()?;
