@@ -140,6 +140,8 @@ pub struct RecoverRequest {
     pub output: PathBuf,
     pub offline_confirmed: bool,
     pub export_metadata: bool,
+    #[serde(default)]
+    pub allow_low_space: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
 struct Stamp {
@@ -1023,6 +1025,15 @@ fn backup(src: &Path, dst: &Path, job: &Job) -> Result<()> {
     Ok(())
 }
 
+fn check_storage(required: u64, free: u64, allow_low_space: bool) -> Result<bool> {
+    if free < required && !allow_low_space {
+        return Err(format!(
+            "Not enough free storage. Estimated need: {}; available: {}; short by {}. Conservative estimate; optional exports may need more. Select Force anyway to try despite the risk of incomplete output.",
+            human_size(required), human_size(free), human_size(required - free)
+        ).into());
+    }
+    Ok(free < required)
+}
 pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Value> {
     if !req.offline_confirmed {
         return Err("Confirm Hydrus is completely stopped.".into());
@@ -1051,11 +1062,9 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
     let core_bytes = staged_names.iter().map(|n| before[n].len).sum::<u64>();
     let required = core_bytes.saturating_mul(3);
     let free = fs2::available_space(&parent)?;
-    if free < required {
-        return Err(format!(
-            "Not enough free storage. Estimated need: {}; available: {}; short by {}. This is a conservative estimate for core databases and sidecars; optional exports may need more.",
-            human_size(required), human_size(free), human_size(required - free)
-        ).into());
+    let forced_low_space = check_storage(required, free, req.allow_low_space)?;
+    if forced_low_space {
+        job.say(format!("WARNING: low storage estimate explicitly overridden. Estimated need {}, available {}. The recovery may stop incomplete if the destination fills.",human_size(required),human_size(free)));
     }
     fs::create_dir(&output)?;
     let stage = output.join("staged");
@@ -1063,7 +1072,7 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
     fs::create_dir(&stage)?;
     fs::create_dir(&candidate)?;
     let report_path = output.join("report.json");
-    let mut report = json!({"format":1,"mode":"recovery","status":"copying","files":{},"source_bytes":total,"candidate_ready_for_hydrus":false,"staged_core_bytes":core_bytes,"source_cache_bytes":total-core_bytes,"warning":"Do not replace your live database. Candidate needs separate Hydrus validation; media and rebuildable caches not copied."});
+    let mut report = json!({"format":1,"mode":"recovery","status":"copying","storage_preflight":{"estimated_required_bytes":required,"available_bytes":free,"override_requested":req.allow_low_space,"under_estimate_override":forced_low_space},"files":{},"source_bytes":total,"candidate_ready_for_hydrus":false,"staged_core_bytes":core_bytes,"source_cache_bytes":total-core_bytes,"warning":"Do not replace your live database. Candidate needs separate Hydrus validation; media and rebuildable caches not copied."});
     write_report(&report_path, &report)?;
     let result = (|| -> Result<()> {
         for n in &staged_names {
@@ -1200,7 +1209,11 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
     if let Err(e) = result {
         report["status"] = json!("interrupted_or_failed");
         report["error"] = json!(e.to_string());
-        write_report(&report_path, &report)?;
+        if let Err(report_error) = write_report(&report_path, &report) {
+            job.say(format!(
+                "WARNING: could not update report after recovery failed: {report_error}"
+            ));
+        }
         return Err(e);
     }
     write_report(&report_path, &report)?;
@@ -1328,6 +1341,13 @@ pub fn api_inventory(port: u16, key: &str, job: &Job) -> Result<Value> {
 #[cfg(test)]
 mod display_tests {
     use super::*;
+    #[test]
+    fn low_space_guard_is_opt_in_only() {
+        assert!(check_storage(100, 99, false).is_err());
+        assert!(check_storage(100, 99, true).unwrap());
+        assert!(!check_storage(100, 100, false).unwrap());
+        assert!(!check_storage(100, 100, true).unwrap());
+    }
     #[test]
     fn sizes_choose_readable_binary_units() {
         assert_eq!(human_size(0), "0 B");

@@ -71,6 +71,7 @@ function App(){
  const [status,setStatus]=useState("");
  const [operationCheck,setOperationCheck]=useState<string|undefined>();
  const [workers,setWorkers]=useState(2);
+ const [forceSpace,setForceSpace]=useState(false);
  const [logError,setLogError]=useState("");
  const [version,setVersion]=useState(0),[update,setUpdate]=useState<Update|null>(null),[checkingUpdate,setCheckingUpdate]=useState(false),[installing,setInstalling]=useState(false),[showUpdates,setShowUpdates]=useState(false),[updateMessage,setUpdateMessage]=useState(""),[installedNotes,setInstalledNotes]=useState("");
  async function checkUpdate(manual=false){
@@ -142,7 +143,7 @@ function App(){
  }
  const canOffline=source.trim()!==""&&offline&&!busy&&!installing;
  const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers}});
- const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports}});
+ const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports,allowLowSpace:forceSpace}});
  const checkApi=()=>{const k=key;setKey("");void run("api_inspect",{port:Number(port),key:k});};
  const estimated=report?.mode==="offline-inspection"&&report.members?(report.staged_core_bytes??Object.entries(report.members).filter(([n])=>n!=="client.caches.db").reduce((a,[,v])=>a+(v.bytes??0),0))*3:undefined;
  return <div className="shell">
@@ -190,6 +191,8 @@ function App(){
      <label>New recovery directory</label><div className="row"><input value={output} onChange={e=>setOutput(e.target.value)} placeholder="A new folder on a healthy drive" disabled={busy||installing}/><button className="btn" onClick={()=>browse("output")} disabled={busy||installing}>Browse parent…</button></div>
      {estimated!=null&&<p className="small muted">Estimated free space needed: {bytes(estimated)} for core databases and sidecars. Optional exports may need additional space. The engine checks actual free space before copying.</p>}
      <label className="check"><input type="checkbox" checked={exports} onChange={e=>setExports(e.target.checked)} disabled={busy||installing}/> Export readable SHA-256 hashes, local tags and saved sessions.</label>
+     <label className="check"><input type="checkbox" checked={forceSpace} onChange={e=>setForceSpace(e.target.checked)} disabled={busy||installing}/> Force anyway if estimated free space is insufficient (advanced)</label>
+     {forceSpace&&<div className="notice">Only bypasses the estimate. The destination may fill up and recovery may stop incomplete. Use a destination on a healthy separate drive, not your source drive.</div>}
      <div className="notice">The engine stages core files and sidecars, salvages into a new candidate and leaves rebuildable cache files at the source. The candidate is never automatically restored.</div>
      <div><button className="btn" disabled={!canOffline||!output.trim()} onClick={()=>setConfirm(true)}>Recover to new directory</button></div>
     </section>
@@ -197,7 +200,7 @@ function App(){
 
    {report&&<ReportView report={report}/>}
   </main>
-  {confirm&&<div className="overlay" onClick={()=>setConfirm(false)}><section role="dialog" aria-modal="true" className="card dialog stack" onClick={e=>e.stopPropagation()}><h2>Start a separate recovery?</h2><p>Keep the original backup intact. Recovery may take hours, create a large staged copy and produce incomplete data. The new destination must not already exist.</p><code>{output}</code><div className="row end"><button className="btn" onClick={()=>setConfirm(false)}>Cancel</button><button className="btn primary" onClick={recover}>Create recovery copy</button></div></section></div>}
+  {confirm&&<div className="overlay" onClick={()=>setConfirm(false)}><section role="dialog" aria-modal="true" className="card dialog stack" onClick={e=>e.stopPropagation()}><h2>Start a separate recovery?</h2><p>Keep the original backup intact. Recovery may take hours, create a large staged copy and produce incomplete data. The new destination must not already exist.</p>{forceSpace&&<p className="warn">Low-space override is enabled. This may leave incomplete output if the destination fills.</p>}<code>{output}</code><div className="row end"><button className="btn" onClick={()=>setConfirm(false)}>Cancel</button><button className="btn primary" onClick={recover}>Create recovery copy</button></div></section></div>}
  </div>
 }
 createRoot(document.getElementById("root")!).render(<App/>);

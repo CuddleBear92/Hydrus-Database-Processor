@@ -40,6 +40,7 @@ fn changing_source_stops_before_repair() {
             output: output.clone(),
             offline_confirmed: true,
             export_metadata: false,
+            allow_low_space: false,
         },
         &PathBuf::from("never-run"),
         &job,
@@ -76,7 +77,8 @@ fn cancelled_inspection_and_recovery_leave_source_untouched() {
             source: source.clone(),
             output: out.clone(),
             offline_confirmed: true,
-            export_metadata: false
+            export_metadata: false,
+            allow_low_space: false,
         },
         &PathBuf::from("never-run"),
         &job
@@ -175,4 +177,24 @@ fn offline_inspection_worker_cancel_preserves_source() {
     )
     .is_err());
     assert_eq!(contents, fs::read(source.join("client.master.db")).unwrap());
+}
+
+#[test]
+fn force_low_space_never_overrides_source_protection() {
+    let (_temp, source) = fixture();
+    let before = fs::read(source.join("client.db")).unwrap();
+    let result = recover(
+        RecoverRequest {
+            source: source.clone(),
+            output: source.join("forbidden"),
+            offline_confirmed: true,
+            export_metadata: false,
+            allow_low_space: true,
+        },
+        &PathBuf::from("never-run"),
+        &Job::silent(),
+    );
+    assert!(result.is_err());
+    assert!(!source.join("forbidden").exists());
+    assert_eq!(fs::read(source.join("client.db")).unwrap(), before);
 }

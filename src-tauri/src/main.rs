@@ -265,7 +265,10 @@ async fn recover(app: tauri::AppHandle, request: RecoverRequest) -> Result<Value
                 .into(),
         );
     };
-    let detail = format!("export metadata: {}", request.export_metadata);
+    let detail = format!(
+        "export metadata: {} | allow low storage: {}",
+        request.export_metadata, request.allow_low_space
+    );
     task(app, "Recovery", detail, move |job| {
         hydrus_recovery::recover(request, &tool, &job)
     })
