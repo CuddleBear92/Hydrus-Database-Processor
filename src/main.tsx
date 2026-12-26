@@ -3,10 +3,12 @@ import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { reportFilename, type ReportIdentity } from "./report";
 import "./styles.css";
+import TargetedChecks,{type Resolution,type Target} from "./TargetedChecks";
 
-type Member = { coverage_bytes_done?:number; coverage_bytes_total?:number; status?: string; bytes?: number; sidecars?: string[]; integrity?: string[]; counts?: Record<string,number|null>; hydrus_version?: number; metadata_error?: string; error?: string; method?: string; services?: {id:number,type:number,name:string}[]; storage_roots?: {location:string,status:string}[]; saved_search_session_records?: Record<string,Record<string,number>|null>; metadata?: Member; };
-type Report = { mode?: string; status?: string; check?: string; warning?: string; members?: Record<string,Member>; files?: Record<string,Member>; source_bytes?:number; staged_core_bytes?:number; missing_required?:string[]; reference_validation?:{status:string;checks?:Record<string,number>;error?:string}; data_exports?:Record<string,{status?:string;rows?:number;unresolved?:number;skipped?:number;error?:string}>; version?:{version?:number;hydrus_version?:number}; services?: {name:string,type:number,type_pretty?:string}[]; stats?:Record<string,number>; sample_hashes?:number; sample_metadata_rows?:number; services_error?:string; stats_error?:string; pages_error?:string; sample_error?:string; current_pages?:PageNode; };
+type Member = { database?:string; table?:string; command?:string; implementation_sql?:string; elapsed_ms?:number; integrity_elapsed_ms?:number; metadata_elapsed_ms?:number; coverage_bytes_done?:number; coverage_bytes_total?:number; status?: string; bytes?: number; sidecars?: string[]; integrity?: string[]; counts?: Record<string,number|null>; hydrus_version?: number; metadata_error?: string; error?: string; method?: string; services?: {id:number,type:number,name:string}[]; storage_roots?: {location:string,status:string}[]; saved_search_session_records?: Record<string,Record<string,number>|null>; metadata?: Member; };
+type Report = ReportIdentity & { selected_databases?:string[]; command?:string; operation_name?:string; operation_started_unix_ms?:number; operation_elapsed_ms?:number; operation_phases?:{elapsed_ms:number;database?:string;status?:string;label:string}[]; operation_phases_omitted?:number; mode?: string; status?: string; check?: string; warning?: string; members?: Record<string,Member>; files?: Record<string,Member>; source_bytes?:number; staged_core_bytes?:number; missing_required?:string[]; reference_validation?:{status:string;checks?:Record<string,number>;error?:string}; data_exports?:Record<string,{status?:string;rows?:number;unresolved?:number;skipped?:number;error?:string}>; version?:{version?:number;hydrus_version?:number}; services?: {name:string,type:number,type_pretty?:string}[]; stats?:Record<string,number>; sample_hashes?:number; sample_metadata_rows?:number; services_error?:string; stats_error?:string; pages_error?:string; sample_error?:string; current_pages?:PageNode; };
 type PageNode = {name?:string;type?:number;children?:PageNode[]};
 type Progress = {message:string;coverageOnly?:boolean;coverageBytesDone?:number;coverageBytesTotal?:number;tablesDone?:number;tablesTotal?:number;bytesDone?:number;bytesTotal?:number;pagesDone?:number;pagesTotal?:number;database?:string;status?:string;heartbeat?:boolean};
 type LogEntry = Progress & {time:number; id:number};
@@ -15,23 +17,45 @@ type LiveStep = {message:string;phaseLabel:string;completedPhases:CompletedPhase
 const activePhase=(status?:string)=>status==="checking"||status==="copying";
 function elapsed(ms:number){const seconds=Math.max(0,Math.floor(ms/1000));return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,"0")).join(":");}
 type Update = {number:number;notes:string;asset:string;size:number;digest:string};
+type Release = {number:number;title:string;date?:string|null;notes:string};
+type Paths = {source:string;output:string};
+type PathStatus = {source:string;output:string};
+type UpdateStatus = {available:Update|null;releases:Release[];cached:boolean};
+function ReleaseNotes({notes}:{notes:string}){
+ const lines=notes.trim().split(/\r?\n/);
+ // GitHub release notes use simple headings and lists. Render text as text,
+ // not HTML or remote links, to avoid executable content in the WebView.
+ const inline=(line:string)=>line.split(/(\*\*[^*]+\*\*)/g).map((part,i)=>part.startsWith("**")&&part.endsWith("**")?<strong key={i}>{part.slice(2,-2)}</strong>:part);
+ return <div className="release-notes">{notes.trim()?lines.map((line,i)=>{
+  if(!line.trim())return <div key={i} className="release-space"/>;
+  const heading=/^#{1,6} +(.+)$/.exec(line), bullet=/^[-*] +(.+)$/.exec(line);
+  return heading?<h3 key={i}>{inline(heading[1])}</h3>:bullet?<p key={i} className="release-bullet">• <span>{inline(bullet[1])}</span></p>:<p key={i}>{inline(line)}</p>;
+ }):<p className="muted">No release notes published.</p>}</div>;
+}
 type Mode = "offline" | "api";
 const labels:Record<string,string> = {
-  ok:"SQLite check passed", sqlite_ok:"SQLite check passed", missing:"Missing required file", missing_rebuildable:"Missing rebuildable cache", deferred_rebuildable:"Rebuildable · skipped",
+  partial_ok:"Partial check passed", missing_target:"Table missing · not checked", not_selected:"Not selected", ok:"SQLite check passed", sqlite_ok:"SQLite check passed", missing:"Missing required file", missing_rebuildable:"Missing rebuildable cache", deferred_rebuildable:"Rebuildable · skipped",
   queued:"Queued", copying:"Copying", staged:"Staged", stopped:"Stopped / incomplete", needs_staged_check:"Sidecars present · stage first", unreadable:"Unreadable", integrity_errors:"Integrity errors", failed:"Failed", checking:"Checking",
   candidate_needs_hydrus_validation:"Candidate needs Hydrus validation", candidate_has_unresolved_references:"Unresolved references", partial_salvage:"Partial salvage",
   known_checks_passed:"Known reference checks passed", issues:"Reference issues", unknown:"Unknown", connected:"Connected", unavailable:"Unavailable", access_unavailable:"API access unavailable",
   readable_rows_exported:"Readable rows exported", incomplete:"Incomplete", interrupted_or_failed:"Interrupted or failed"
 };
 function statusLabel(s?:string,check?:string){if(s==="ok"&&check==="quick_check")return "Quick check passed";if(s==="ok"&&check==="integrity_check")return "Full check passed";if(s==="ok"&&check==="parallel_integrity_check")return "Parallel checks passed";return labels[s??""]??s?.replaceAll("_"," ")??"Unknown";}
-function tone(s?:string){return ["ok","sqlite_ok","known_checks_passed","connected","readable_rows_exported"].includes(s??"")?"ok":["failed","unreadable","integrity_errors","issues","missing","incomplete","access_unavailable","unavailable","interrupted_or_failed"].includes(s??"")?"err":"warn";}
+function tone(s?:string){return ["ok","partial_ok","sqlite_ok","known_checks_passed","connected","readable_rows_exported"].includes(s??"")?"ok":["failed","unreadable","integrity_errors","issues","missing","missing_target","incomplete","access_unavailable","unavailable","interrupted_or_failed"].includes(s??"")?"err":"warn";}
 function percent(done:number,total:number){return total<=0?"0":(Math.floor(1000*Math.min(done,total)/total)/10).toLocaleString(undefined,{maximumFractionDigits:1});}
 function bytes(n?:number){if(n==null)return "Unknown";if(n<1024)return n+" B";const u=["KiB","MiB","GiB","TiB"];let v=n/1024,i=0;while(v>=1024&&i<u.length-1){v/=1024;i++;}return v.toLocaleString(undefined,{maximumFractionDigits:1})+" "+u[i];}
 const names:Record<string,string>={"client.db":"Library, services and saved sessions","client.master.db":"SHA-256 hashes and tag definitions","client.mappings.db":"Local tag associations","client.caches.db":"Rebuildable cache"};
+function HelpLink({link,children}:{link:"sqlite"|"sqlite_recovery"|"hydrus_recovery"|"hydrus_api";children:React.ReactNode}){const [error,setError]=useState("");return <><button type="button" className="help-link" onClick={()=>invoke("open_help_link",{link}).catch(e=>setError(String(e)))}>{children} ↗</button>{error&&<small role="alert" className="err">{error}</small>}</>}
+function Help({label,children}:{label:string;children:React.ReactNode}){return <details className="operation-help"><summary aria-label={label} title={label}>?</summary><div>{children}</div></details>}
 function PageTree({node}:{node?:PageNode}) {return node?.name ? <li>{node.name}{node.children?.length ? <ul>{node.children.map((c,i)=><PageTree key={i} node={c}/>)}</ul>:null}</li>:null}
 function MemberDetails({member}:{member:Member}){
  const d=member.metadata??member;
  return <div className="details">
+  {member.command&&<code>{member.command}</code>}
+  {member.implementation_sql&&<small>Executed with bound table name: <code>{member.implementation_sql}</code></small>}
+  {member.elapsed_ms!=null&&<small>Took {elapsed(member.elapsed_ms)}</small>}
+  {member.integrity_elapsed_ms!=null&&<small>SQLite check took {elapsed(member.integrity_elapsed_ms)}</small>}
+  {member.metadata_elapsed_ms!=null&&<small>Metadata read took {elapsed(member.metadata_elapsed_ms)}</small>}
   {member.coverage_bytes_total!=null&&<p>Unique database pages read: <b>{bytes(member.coverage_bytes_done)} / {bytes(member.coverage_bytes_total)} ({percent(member.coverage_bytes_done??0,member.coverage_bytes_total)}%)</b> · read coverage, not integrity completion.</p>}
   {member.integrity?.length ? <p className={member.integrity[0]==="ok"?"ok":"err"}>{member.integrity.join("; ")}</p>:null}
   {member.error||d.metadata_error?<p className="err">{member.error??d.metadata_error}</p>:null}
@@ -47,10 +71,12 @@ function ReportView({report}:{report:Report}){
  const members=report.members??report.files;
  return <section className="card stack">
   <div className="row spread"><h2>Results</h2>{report.status&&<span className={"badge "+tone(report.status)}>{statusLabel(report.status)}</span>}</div>
+  {report.operation_started_unix_ms!=null&&<div className="small muted">{report.operation_name} · Started {new Date(report.operation_started_unix_ms).toLocaleString()} · {report.operation_completed_unix_ms!=null?`Completed ${new Date(report.operation_completed_unix_ms).toLocaleString()}`:""} · Took {elapsed(report.operation_elapsed_ms??0)}</div>}
   {report.warning&&<div className="notice">{report.warning}</div>}
+  {report.command&&<p><code>{report.command}</code></p>}
   {members&&<>
    <div className="metric-grid">
-    <div className="metric"><span>Database files</span><strong>{Object.values(members).filter(m=>["ok","sqlite_ok"].includes(m.status??"")).length} / 3</strong><small>Core checks passed</small></div>
+    <div className="metric"><span>{report.mode==="targeted-inspection"?"Table checks":"Database files"}</span><strong>{Object.values(members).filter(m=>["ok","sqlite_ok","partial_ok"].includes(m.status??"")).length} / {report.mode==="targeted-inspection"?Object.keys(members).length:report.selected_databases?.length??3}</strong><small>{report.mode==="targeted-inspection"?"Partial table checks passed":report.selected_databases?"Selected file checks passed":"Core checks passed"}</small></div>
     <div className="metric"><span>Detected source size</span><strong>{bytes(report.source_bytes)}</strong><small>Including rebuildable cache</small></div>
     <div className="metric"><span>Hydrus version</span><strong>{members["client.db"]?.hydrus_version??members["client.db"]?.metadata?.hydrus_version??"Unknown"}</strong><small>Not automatically upgraded</small></div>
    </div>
@@ -66,6 +92,7 @@ function ReportView({report}:{report:Report}){
    {report.current_pages?.name&&<><h3>Open pages</h3><ul><PageTree node={report.current_pages}/></ul></>}
    {[report.services_error,report.stats_error,report.pages_error,report.sample_error].filter(Boolean).map((e,i)=><p className="warn" key={i}>Some API data unavailable: {e}</p>)}
   </>}
+  {!!report.operation_phases?.length&&<details><summary>Operation timeline</summary><div className="report-timeline">{report.operation_phases.map((phase,i)=><p key={i}><b>{elapsed(phase.elapsed_ms)}</b> · {phase.database?phase.database+" · ":""}{phase.label}</p>)}{!!report.operation_phases_omitted&&<small>{report.operation_phases_omitted.toLocaleString()} additional events omitted; see the rotating operation log.</small>}</div></details>}
   <details><summary>Technical JSON report</summary><pre>{JSON.stringify(report,null,2)}</pre></details>
  </section>;
 }
@@ -74,21 +101,42 @@ function App(){
  const [port,setPort]=useState("45869"),[key,setKey]=useState(""),[report,setReport]=useState<Report|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(""),[progress,setProgress]=useState<Progress>({message:"Ready"}),[confirm,setConfirm]=useState(false);
  const [status,setStatus]=useState("");
  const [operationCheck,setOperationCheck]=useState<string|undefined>();
+ const [operationTotal,setOperationTotal]=useState(3);
+ const [databases,setDatabases]=useState(Object.keys(names).filter(n=>n!=="client.caches.db"));
  const [workers,setWorkers]=useState(2);
  const [parallelTables,setParallelTables]=useState(false),[tableWorkers,setTableWorkers]=useState(4),[cacheMib,setCacheMib]=useState(512);
  const [forceSpace,setForceSpace]=useState(false);
  const [logError,setLogError]=useState("");
- const [version,setVersion]=useState(0),[update,setUpdate]=useState<Update|null>(null),[checkingUpdate,setCheckingUpdate]=useState(false),[installing,setInstalling]=useState(false),[showUpdates,setShowUpdates]=useState(false),[updateMessage,setUpdateMessage]=useState(""),[installedNotes,setInstalledNotes]=useState("");
+ const [version,setVersion]=useState(0),[update,setUpdate]=useState<Update|null>(null),[checkingUpdate,setCheckingUpdate]=useState(false),[installing,setInstalling]=useState(false),[showUpdates,setShowUpdates]=useState(false),[updateMessage,setUpdateMessage]=useState("");
+ const [releases,setReleases]=useState<Release[]>([]),[cachedReleases,setCachedReleases]=useState(false),[fromInstalled,setFromInstalled]=useState(false),[download,setDownload]=useState<{done:number;total:number}|null>(null);
+ const [pathsLoaded,setPathsLoaded]=useState(false),[pathStatus,setPathStatus]=useState<PathStatus|null>(null),[pathError,setPathError]=useState("");
+ const pathValues=useRef<Paths>({source:"",output:""}),pathWrites=useRef(Promise.resolve()),updateCheckInFlight=useRef(false);
+ function storePath(which:keyof Paths,value:string){
+  // Serialize atomic writes so fast typing cannot overwrite a newer value.
+  const next={...pathValues.current,[which]:value};
+  pathValues.current=next;
+  setPathStatus(null);
+  if(which==="source"){setSource(value);setReport(null);setOffline(false);}
+  else setOutput(value);
+  pathWrites.current=pathWrites.current.then(()=>invoke("save_paths",{paths:next})).then(()=>setPathError(""),e=>setPathError("Could not save portable paths: "+String(e)));
+ }
  async function checkUpdate(manual=false){
+  if(updateCheckInFlight.current)return;
+  updateCheckInFlight.current=true;
   setCheckingUpdate(true);setUpdateMessage("");
-  try{const result=await invoke<{available:Update|null;installed_notes:string}>("check_update");setUpdate(result.available);setInstalledNotes(result.installed_notes);if(manual&&!result.available)setUpdateMessage("You have the latest available preview.");}
-  catch(e){if(manual)setUpdateMessage(String(e));}
-  finally{setCheckingUpdate(false);}
+  try{
+   const result=await invoke<UpdateStatus>("check_update");
+   setUpdate(result.available);setReleases(result.releases);setCachedReleases(result.cached);
+   if(result.cached)setUpdateMessage("Could not reach GitHub. Showing the last downloaded changelog; check again before updating.");
+   else if(manual&&!result.available)setUpdateMessage("No newer verified portable package available.");
+  }
+  catch(e){setUpdate(null);setCachedReleases(true);setUpdateMessage("Could not check for updates: "+String(e));}
+  finally{updateCheckInFlight.current=false;setCheckingUpdate(false);}
  }
  async function applyUpdate(){
-  if(!update||busy||installing)return;
-  setInstalling(true);setUpdateMessage("Downloading and verifying update…");
-  try{await invoke("install_update",{number:update.number});}
+  if(!update||busy||installing||checkingUpdate||cachedReleases)return;
+  setInstalling(true);setDownload(null);setUpdateMessage("Checking published package…");
+  try{await pathWrites.current;await invoke("install_update",{number:update.number});}
   catch(e){setUpdateMessage(String(e));setInstalling(false);}
  }
 
@@ -122,52 +170,71 @@ function App(){
     const completed=changed&&previous&&activePhase(previous.status)
      ? [...completedPhases,{label:previous.phaseLabel,duration:Math.max(0,time-previous.since)}]
      : completedPhases;
-    return {...old,[db]:{...coverage,finished:previous?.finished||["ok","integrity_errors","unreadable"].includes(stepStatus),message:p.message,status:stepStatus,phaseLabel:changed?p.message:(previous?.phaseLabel??p.message),completedPhases:completed,since:changed?time:(previous?.since??time),lastActivity:previous?.lastActivity,bytesDone:p.bytesDone??undefined,bytesTotal:p.bytesTotal??undefined,pagesDone:p.pagesDone??undefined,pagesTotal:p.pagesTotal??undefined}};
+    return {...old,[db]:{...coverage,finished:previous?.finished||["ok","partial_ok","integrity_errors","unreadable"].includes(stepStatus),message:p.message,status:stepStatus,phaseLabel:changed?p.message:(previous?.phaseLabel??p.message),completedPhases:completed,since:changed?time:(previous?.since??time),lastActivity:previous?.lastActivity,bytesDone:p.bytesDone??undefined,bytesTotal:p.bytesTotal??undefined,pagesDone:p.pagesDone??undefined,pagesTotal:p.pagesTotal??undefined}};
    });
   }
  }
  useEffect(()=>{
   invoke("gui_ready").catch(()=>{});
+  invoke<Paths>("load_paths").then(paths=>{
+   pathValues.current=paths;setSource(paths.source);setOutput(paths.output);
+  }).catch(e=>setPathError("Could not read portable paths: "+String(e))).finally(()=>setPathsLoaded(true));
   invoke<number>("preview_version").then(setVersion).catch(()=>{});
   invoke<{error?:string}>("log_status").then(s=>setLogError(s.error??"")).catch(()=>{});
-  void checkUpdate();
+  // Show cached notes immediately, then do the ordinary fresh update check.
+  invoke<Release[]>("load_release_history").then(history=>{
+   if(history.length&&!updateCheckInFlight.current){setReleases(history);setCachedReleases(true);}
+  }).catch(()=>{}).finally(()=>void checkUpdate());
   let disposed=false;const unsubs: (()=>void)[]=[];
-  for(const p of [listen<string>("operation-log-error",e=>setLogError(e.payload)),listen<Progress>("recovery-progress",e=>record(e.payload)),listen("recovery-close-pending",()=>record({message:"Operation still active. Close again when finished."}))])p.then(u=>disposed?u():unsubs.push(u)).catch(()=>{});
+  for(const p of [listen<{done:number;total:number}>("update-download",e=>{
+   setDownload(e.payload);setUpdateMessage(e.payload.done===e.payload.total?"Verifying package and preparing restart…":"Downloading update…");
+  }),listen<string>("operation-log-error",e=>setLogError(e.payload)),listen<Progress>("recovery-progress",e=>record(e.payload)),listen("recovery-close-pending",()=>record({message:"Operation still active. Close again when finished."}))])p.then(u=>disposed?u():unsubs.push(u)).catch(()=>{});
   return()=>{disposed=true;unsubs.forEach(u=>u());};
  },[]);
+ useEffect(()=>{
+  if(!pathsLoaded)return;
+  let active=true;
+  const timer=setTimeout(()=>invoke<PathStatus>("validate_paths",{paths:{source,output}}).then(status=>{if(active)setPathStatus(status);}).catch(e=>{if(active)setPathError("Could not validate selected paths: "+String(e));}),200);
+  return()=>{active=false;clearTimeout(timer);};
+ },[pathsLoaded,source,output]);
  useEffect(()=>{if(!busy)return;const id=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(id)},[busy]);
  useEffect(()=>{if(followLog.current&&logBox.current)logBox.current.scrollTop=logBox.current.scrollHeight;},[log]);
  async function browse(which:"source"|"output"){
   try{
-   const value=await open({directory:true,multiple:false,title:which==="source"?"Select extracted Hydrus database folder":"Select parent of new recovery folder",defaultPath:which==="source"?source||undefined:output||undefined});
+   // A removed folder must not prevent reopening the picker.
+   const defaultPath=which==="source"
+    ? pathStatus?.source==="ready"?source:undefined
+    : pathStatus?.output==="ready"?output.match(/^.*[\\/]/)?.[0]:undefined;
+   const value=await open({directory:true,multiple:false,title:which==="source"?"Select extracted Hydrus database folder":"Select parent of new recovery folder",defaultPath});
    if(typeof value==="string"){
-    if(which==="source"){setSource(value);setReport(null);setOffline(false);}
-    else setOutput(value.replace(/[\\/]$/,"")+(value.includes("\\")?"\\":"/")+"hydrus-recovery");
+    if(which==="source")storePath("source",value);
+    else storePath("output",value.replace(/[\\/]$/,"")+(value.includes("\\")?"\\":"/")+"hydrus-recovery");
    }
   }catch(e){setError(String(e))}
  }
- async function run(command:string,params:Record<string,unknown>){
+ async function run<T=Report>(command:string,params:Record<string,unknown>):Promise<T|undefined>{
   if(installing)return;
-  setOperationCheck(command==="inspect"?(full?(parallelTables?"parallel_integrity_check":"integrity_check"):"quick_check"):undefined);
+  setOperationCheck(command==="inspect"?(full?(parallelTables?"parallel_integrity_check":"integrity_check"):"quick_check"):command==="inspect_targets"?"table_integrity_check":undefined);
+  setOperationTotal(command==="inspect"?databases.length:command==="inspect_targets"?(params.request as {targets:Target[]}).targets.length:0);
   setBusy(true);setError("");setStatus("");setReport(null);setSteps({});setLog([]);followLog.current=true;
   const start=Date.now();setStarted(start);setNow(start);record({message:"Preparing…"});setConfirm(false);
-  try{const r=await invoke<Report>(command,params);setReport(r);record({message:"Complete · Review results"});}
+  try{const r=await invoke<T>(command,params);if(command!=="resolve_check_targets")setReport(r as unknown as Report);record({message:"Complete · Review results"});return r;}
   catch(e){setError(String(e));record({message:"Stopped · Review error and any staged output"});}
   finally{setNow(Date.now());setBusy(false)}
  }
  async function saveReport(){
   if(!report)return;
-  try{const path=await save({title:"Save a new JSON report",defaultPath:"hydrus-report.json",filters:[{name:"JSON",extensions:["json"]}]});if(path){await invoke("save_report",{path,report});setStatus("Report saved.");}}
+  try{const path=await save({title:"Save a new JSON report",defaultPath:reportFilename(report,version),filters:[{name:"JSON",extensions:["json"]}]});if(path){await invoke("save_report",{path,report});setStatus("Report saved.");}}
   catch(e){setError(String(e))}
  }
- const canOffline=source.trim()!==""&&offline&&!busy&&!installing;
- const inspect=()=>run("inspect",{request:{source,full,offlineConfirmed:offline,workers:full&&parallelTables?tableWorkers:workers,parallelTables:full&&parallelTables,cacheMib}});
+ const canOffline=source.trim()!==""&&offline&&pathsLoaded&&pathStatus?.source==="ready"&&!busy&&!installing;
+ const inspect=()=>run("inspect",{databases,request:{source,full,offlineConfirmed:offline,workers:full&&parallelTables?tableWorkers:workers,parallelTables:full&&parallelTables,cacheMib}});
  const recover=()=>run("recover",{request:{source,output,offlineConfirmed:offline,exportMetadata:exports,allowLowSpace:forceSpace}});
  const checkApi=()=>{const k=key;setKey("");void run("api_inspect",{port:Number(port),key:k});};
- const coreSteps=Object.entries(steps).filter(([name])=>name!=="client.caches.db");
- const excluded=coreSteps.filter(([,s])=>["missing","needs_staged_check"].includes(s.status)).length;
- const checkTotal=3-excluded;
- const checkDone=coreSteps.filter(([,s])=>s.finished).length;
+ const checkSteps=Object.values(steps).filter(s=>!["not_selected","deferred_rebuildable","missing_rebuildable"].includes(s.status));
+ const excluded=checkSteps.filter(s=>["missing","missing_target","needs_staged_check"].includes(s.status)).length;
+ const checkTotal=operationTotal-excluded;
+ const checkDone=checkSteps.filter(s=>s.finished).length;
  const estimated=report?.mode==="offline-inspection"&&report.members?(report.staged_core_bytes??Object.entries(report.members).filter(([n])=>n!=="client.caches.db").reduce((a,[,v])=>a+(v.bytes??0),0))*3:undefined;
  return <div className="shell">
   <aside><div className="brand"><div className="brand-icon">◈</div><div><b>Hydrus</b><span>DATABASE PROCESSOR</span></div></div>
@@ -178,20 +245,29 @@ function App(){
   </aside>
   <main>
    {logError&&<div className="notice" role="alert">Persistent log unavailable: {logError}</div>}
-   {showUpdates&&<div className="overlay" role="dialog" aria-label="Updates"><section className="card dialog stack">
-    <div className="row spread"><h2>Updates &amp; changelog</h2><button className="btn" disabled={installing} onClick={()=>setShowUpdates(false)}>Close</button></div>
-    <p>Installed: {version?"Preview "+version:"Development build"}</p>
-    {update&&<><h3>Preview {update.number} · {bytes(update.size)}</h3><pre className="release-notes">{update.notes||"No release notes published."}</pre></>}
-    {installedNotes&&<details><summary>Installed preview changelog</summary><pre className="release-notes">{installedNotes}</pre></details>}
+   {showUpdates&&<div className="overlay" role="dialog" aria-modal="true" aria-label="Updates"><section className="card dialog update-dialog stack">
+    <div className="row spread"><h2>What's new</h2><button className="btn" disabled={installing} onClick={()=>setShowUpdates(false)}>Close</button></div>
+    <div className="row spread update-header">
+     <p>Installed: <b>{version?"Preview "+version:"Development build"}</b> {update?<span className="accent">Preview {update.number} available · {bytes(update.size)}</span>:!checkingUpdate&&!cachedReleases&&releases.length>0&&releases[0].number<=version?<span className="muted">Latest preview</span>:null}</p>
+     <label className="check"><input type="checkbox" checked={fromInstalled} onChange={e=>setFromInstalled(e.target.checked)} disabled={!version}/> From installed version onward</label>
+    </div>
+    <div className="release-list" aria-label="Up to 50 recent published previews">
+     {releases.some(r=>!fromInstalled||r.number>=version)?releases.filter(r=>!fromInstalled||r.number>=version).map(r=><article key={r.number} className={"release-card"+(r.number===version?" installed":"")}>
+      <div className="row spread"><div className="row release-meta"><b>Preview {r.number}</b><span className="badge warn">preview</span>{r.number===version&&<span className="badge ok">installed</span>}{r.date&&<small>{new Date(r.date).toLocaleDateString()}</small>}</div><button className="release-link" onClick={()=>invoke("open_release",{number:r.number}).catch(e=>setUpdateMessage(String(e)))}>GitHub ↗</button></div>
+      <h3>{r.title}</h3><ReleaseNotes notes={r.notes}/>
+     </article>):<p className="muted">{checkingUpdate?"Loading published previews…":fromInstalled&&releases.length?"No listed previews at or above the installed version. Turn off the filter to see older releases.":"No changelog cached. Check for updates to load recent previews."}</p>}
+    </div>
+    {cachedReleases&&<p className="muted small">Showing offline history only. A live check is required before installing an update.</p>}
     {update&&busy&&<p className="warn">Finish or cancel the database operation before updating.</p>}
     {update&&report&&!busy&&<p className="warn">Save any report you want to keep before restarting.</p>}
     {updateMessage&&<p role="status">{updateMessage}</p>}
-    <div className="row"><button className="btn" disabled={checkingUpdate||installing} onClick={()=>checkUpdate(true)}>{checkingUpdate?"Checking…":"Check for updates"}</button>{update&&<button className="btn primary" disabled={busy||installing||checkingUpdate} onClick={applyUpdate}>{installing?"Updating…":"Update and restart"}</button>}</div>
+    {installing&&<><progress aria-label="Update download" max={download?.total} value={download?.done}/>{download&&<small>{bytes(download.done)} / {bytes(download.total)}</small>}</>}
+    <div className="row"><button className="btn" disabled={checkingUpdate||installing} onClick={()=>checkUpdate(true)}>{checkingUpdate?"Checking…":"Check for updates"}</button>{update&&<button className="btn primary" disabled={busy||installing||checkingUpdate||cachedReleases} onClick={applyUpdate}>{installing?"Updating…":"Update and restart"}</button>}</div>
    </section></div>}
    <header><div><h1>{mode==="offline"?"Database recovery":"Live Client API"}</h1><p className="muted">{mode==="offline"?"Inspect an offline database, then recover to a separate copy.":"Inspect a working Hydrus client through authenticated read-only requests."}</p></div><span className="badge ok">Source protected</span></header>
    {(busy||log.length>0)&&<section className="card stack"><div className="row spread"><div className="row"><h2>Progress</h2>{started!==null&&<span className="badge neutral">{elapsed(now-started)}</span>}</div>{busy?<button className="btn" onClick={()=>{record({message:"Stopping safely…"});invoke("cancel").catch(e=>setError(String(e)));}}>Cancel safely</button>:report?<button className="btn" onClick={saveReport}>Save report…</button>:null}</div>
    <div role="status" aria-live="polite" className="row"><span className={busy?"dot running":"dot"}/>{progress.message}</div>
-   {operationCheck?<><div className="row spread"><small>Database check tasks finished</small><b>{checkDone} / {checkTotal}</b></div><progress aria-label="Database checks finished" max={checkTotal||1} value={checkDone}/></>:busy&&<progress max={progress.bytesTotal||progress.pagesTotal||undefined} value={progress.bytesDone??progress.pagesDone??undefined}/>}
+   {operationCheck?<><div className="row spread"><small>{operationCheck==="table_integrity_check"?"Partial table checks finished":"Database check tasks finished"}</small><b>{checkDone} / {checkTotal}</b></div><progress aria-label={operationCheck==="table_integrity_check"?"Partial table checks finished":"Database checks finished"} max={checkTotal||1} value={checkDone}/></>:busy&&<progress max={progress.bytesTotal||progress.pagesTotal||undefined} value={progress.bytesDone??progress.pagesDone??undefined}/>}
    {Object.keys(steps).length>0&&<div className="live-steps">{Object.entries(steps).map(([name,s])=>{
     const stepStatus=!busy&&["checking","copying","queued"].includes(s.status)?"stopped":s.status;
     return <div className="live-step" key={name}><div className="row spread"><b>{name}</b><span className={"badge "+tone(stepStatus)}>{statusLabel(stepStatus,operationCheck)}</span></div><small>{s.message}</small>
@@ -199,7 +275,7 @@ function App(){
     {activePhase(s.status)&&<small>{busy?"Current step: ":"Stopped after: "}{elapsed(now-s.since)}{busy&&s.status==="checking"&&s.lastActivity?" · SQLite activity "+elapsed(now-s.lastActivity)+" ago":""}</small>}
     {operationCheck&&<>
       {s.coverageBytesTotal!=null?<><progress aria-label={`${name} unique page read coverage`} max={s.coverageBytesTotal||1} value={s.coverageBytesDone??0}/><small>Pages read: {bytes(s.coverageBytesDone??0)} / {bytes(s.coverageBytesTotal)} · {percent(s.coverageBytesDone??0,s.coverageBytesTotal)}%</small></>
-        : <><progress aria-label={`${name} check status`} max={1} value={stepStatus==="checking"?undefined:s.finished?1:0}/><small>{stepStatus==="checking"?"Waiting for measured coverage…":s.finished?"Check finished · read coverage unavailable":stepStatus==="queued"?"Queued":stepStatus==="deferred_rebuildable"?"Skipped · rebuildable":"Not scanned"}</small></>}
+        : <><progress aria-label={`${name} check status`} max={1} value={stepStatus==="checking"?undefined:s.finished?1:0}/><small>{stepStatus==="checking"?(operationCheck==="table_integrity_check"?"Checking selected table and indexes…":"Waiting for measured coverage…"):s.finished?"Check finished · read coverage unavailable":stepStatus==="queued"?"Queued":stepStatus==="deferred_rebuildable"?"Skipped · rebuildable":"Not scanned"}</small></>}
       {s.tablesTotal!=null&&s.tablesTotal>0&&<><progress aria-label={`${name} table checks completed`} max={s.tablesTotal} value={s.tablesDone??0}/><small>{s.tablesDone??0} / {s.tablesTotal} table checks finished</small></>}
     </>}
     {s.bytesTotal!=null&&<><progress max={s.bytesTotal||1} value={s.bytesDone??0}/><small>{bytes(s.bytesDone)} / {bytes(s.bytesTotal)}</small></>}
@@ -208,26 +284,36 @@ function App(){
    {log.length>0&&<><div className="row spread"><h3>Live operation log</h3><button className="btn" onClick={()=>{followLog.current=true;if(logBox.current)logBox.current.scrollTop=logBox.current.scrollHeight;}}>Jump to latest</button></div><div ref={logBox} role="log" aria-label="Live operation log" className="operation-log" onScroll={e=>{const el=e.currentTarget;followLog.current=el.scrollHeight-el.scrollTop-el.clientHeight<24;}}>{log.map(l=><div className="log-line" key={l.id}><time>{new Date(l.time).toLocaleTimeString()}</time><span>{l.database&&<b>{l.database} · </b>}{l.message}{l.bytesDone!=null&&l.bytesTotal!=null?" · "+bytes(l.bytesDone)+" / "+bytes(l.bytesTotal):l.pagesTotal!=null?" · "+l.pagesDone?.toLocaleString()+" / "+l.pagesTotal.toLocaleString()+" pages":l.coverageBytesTotal!=null?" · coverage "+bytes(l.coverageBytesDone??0)+" / "+bytes(l.coverageBytesTotal):""}</span></div>)}</div><small>Last 500 on-screen messages. Rotating operation logs are saved in the portable data folder (up to 15 MiB). Read coverage counts unique full SQLite pages returned by the read-only file interface, not check completion. Index comparisons can continue after all pages have been read; no ETA is guessed. Parallel mode also counts completed tables.</small></>}
    {error&&<div role="alert" className="err">{error}</div>}{status&&<p className="ok">{status}</p>}</section>}
    {mode==="offline"?<>
-    <section className="card stack"><div className="row spread"><h2>1. Inspect the database</h2><span className="badge ok">Read-only</span></div>
-     <label>Source database directory</label><div className="row"><input value={source} onChange={e=>{setSource(e.target.value);setReport(null);setOffline(false)}} placeholder="Select the folder containing client.db" disabled={busy||installing}/><button className="btn" onClick={()=>browse("source")} disabled={busy||installing}>Browse…</button></div>
+    <section className="card stack"><div className="row spread"><div className="row"><h2>1. Inspect the database (PRAGMA)</h2><Help label="About SQLite inspection"><p>Quick check omits some expensive index and UNIQUE consistency checks. Full integrity checks SQLite structure but cannot establish Hydrus usability or cross-file logical consistency. Inspection also reads schema and selected metadata, then verifies the source file inventory is unchanged.</p><p>Sidecar-free checks are read-only. WAL or journal files need a staged check. Page-read coverage is not a reliable estimate of remaining work.</p><p><HelpLink link="sqlite">SQLite integrity documentation</HelpLink></p></Help></div><span className="badge ok">Read-only</span></div>
+     <label>Source database directory</label><div className="row"><input value={source} onChange={e=>storePath("source",e.target.value)} placeholder="Select the folder containing client.db" disabled={busy||installing||!pathsLoaded}/><button className="btn" onClick={()=>browse("source")} disabled={busy||installing||!pathsLoaded}>Browse…</button>{source&&<button className="btn" onClick={()=>storePath("source","")} disabled={busy||installing||!pathsLoaded}>Clear</button>}</div>
+     {pathStatus?.source==="missing"&&<p className="warn small">Saved source path is missing or inaccessible. Browse or type the current path.</p>}
+     {pathStatus?.source==="not_directory"&&<p className="warn small">Select the database folder, not an individual file or archive.</p>}
+     {pathError&&<p role="alert" className="warn small">{pathError}</p>}
      <label className="check"><input type="checkbox" checked={offline} onChange={e=>setOffline(e.target.checked)} disabled={busy||installing}/> Hydrus is completely shut down for this database set.</label>
-     <label className="check"><input type="checkbox" checked={full} onChange={e=>setFull(e.target.checked)} disabled={busy||installing}/> Full integrity check (slower on large databases)</label>
+     <details open><summary>Database files to inspect ({databases.length}/4)</summary><div className="stack">{Object.entries(names).map(([name,description])=><label className="check" key={name}><input type="checkbox" checked={databases.includes(name)} onChange={e=>setDatabases(old=>e.target.checked?[...old,name]:old.filter(n=>n!==name))} disabled={busy||installing}/><b>{name}</b> · {description}</label>)}<small>Rebuildable cache is skipped by default. Select it alone to inspect only that file; recovery still excludes it.</small><div className="row"><button className="btn" disabled={busy||installing} onClick={()=>setDatabases(Object.keys(names).filter(n=>n!=="client.caches.db"))}>Core only</button><button className="btn" disabled={busy||installing} onClick={()=>setDatabases(["client.caches.db"])}>Cache only</button><button className="btn" disabled={busy||installing} onClick={()=>setDatabases(Object.keys(names))}>All four</button></div></div></details>
+     <label className="check"><input type="checkbox" checked={full} onChange={e=>setFull(e.target.checked)} disabled={busy||installing}/> Full integrity check (PRAGMA integrity_check; slower on large databases)</label>
+     {!full&&<p className="small muted">Selected: Quick check (<code>PRAGMA quick_check(50)</code>) · default</p>}
+     {full&&!parallelTables&&<p className="small muted">Selected: Full integrity check (<code>PRAGMA integrity_check(50)</code>)</p>}
      {full&&<label className="check"><input type="checkbox" checked={parallelTables} onChange={e=>setParallelTables(e.target.checked)} disabled={busy||installing}/> Parallel table integrity mode (experimental)</label>}
-     {full&&parallelTables?<><div className="row"><label htmlFor="table-workers">Table workers</label><select id="table-workers" value={tableWorkers} onChange={e=>setTableWorkers(Number(e.target.value))} disabled={busy||installing}><option value={2}>2</option><option value={4}>4</option><option value={8}>8</option></select><label htmlFor="cache-mib">SQLite cache budget</label><select id="cache-mib" value={cacheMib} onChange={e=>setCacheMib(Number(e.target.value))} disabled={busy||installing}>{[128,256,512,1024,2048,4096].map(m=><option key={m} value={m}>{m} MiB</option>)}</select></div><p className="muted small">One database file at a time: whole-file quick check, then individual table and index checks concurrently. This is not SQLite's native full check. Speed depends on table sizes, disk and available memory. OS cache is additional.</p></>:<><div className="row"><label htmlFor="workers">Concurrent database checks</label><select id="workers" value={workers} onChange={e=>setWorkers(Number(e.target.value))} disabled={busy||installing}><option value={1}>1 · HDD / low load</option><option value={2}>2 · Balanced SSD</option><option value={3}>3 · Fast SSD</option></select></div><p className="muted small">Runs independent files concurrently; a single SQLite integrity check is not split across cores. Three checks can be slower on a busy disk.</p></>}
-     <div><button className="btn primary" disabled={!canOffline} onClick={inspect}>Inspect read-only</button></div>
+     {full&&parallelTables?<><div className="row"><label htmlFor="table-workers">Table workers</label><select id="table-workers" value={tableWorkers} onChange={e=>setTableWorkers(Number(e.target.value))} disabled={busy||installing}><option value={2}>2</option><option value={4}>4</option><option value={8}>8</option></select><label htmlFor="cache-mib">SQLite cache budget</label><select id="cache-mib" value={cacheMib} onChange={e=>setCacheMib(Number(e.target.value))} disabled={busy||installing}>{[128,256,512,1024,2048,4096].map(m=><option key={m} value={m}>{m} MiB</option>)}</select></div><p className="muted small">One database file at a time: whole-file PRAGMA quick_check(50), then per-table PRAGMA integrity_check via a bound table name. This is not SQLite's native full check. Speed depends on table sizes, disk and available memory. OS cache is additional.</p></>:<><div className="row"><label htmlFor="workers">Concurrent database checks</label><select id="workers" value={workers} onChange={e=>setWorkers(Number(e.target.value))} disabled={busy||installing}><option value={1}>1 · HDD / low load</option><option value={2}>2 · Balanced SSD</option><option value={3}>3 · Fast SSD</option></select></div><p className="muted small">Runs independent files concurrently; a single SQLite integrity check is not split across cores. Three checks can be slower on a busy disk.</p></>}
+     <div><button className="btn primary" disabled={!canOffline||databases.length===0} onClick={inspect}>Inspect read-only (PRAGMA)</button></div>
      <p className="muted small">No source writes, upgrades, cache rebuilding or media movement. Files with journals or WAL need a separate staged check.</p>
+     <TargetedChecks source={source} offline={offline&&pathStatus?.source==="ready"} busy={busy||installing} resolve={input=>run<Resolution>("resolve_check_targets",{request:{source,offlineConfirmed:offline,...input}})} run={targets=>void run("inspect_targets",{request:{source,offlineConfirmed:offline,targets}})}/>
     </section>
-    <section className="card stack"><div className="row spread"><h2>2. Recover to a new directory</h2><span className="badge warn">Separate copy only</span></div>
-     <label>New recovery directory</label><div className="row"><input value={output} onChange={e=>setOutput(e.target.value)} placeholder="A new folder on a healthy drive" disabled={busy||installing}/><button className="btn" onClick={()=>browse("output")} disabled={busy||installing}>Browse parent…</button></div>
+    <section className="card stack"><div className="row spread"><div className="row"><h2>2. Recover to a new directory</h2><Help label="About copy-first recovery"><p>Stage the three core databases and their sidecars, then run integrity checks on the staged files. Readable databases use the SQLite backup API; damaged databases use <code>sqlite3 .recover --ignore-freelist</code>. Validate the new candidate with <code>PRAGMA integrity_check(50)</code> and known cross-file reference queries. Hydrus must remain stopped.</p><p>Optional SELECT-based exports preserve readable SHA-256 hashes, current/deleted local tags, and raw saved-session and favorite-search bytes. They are not an imported or bootable library; IDs may require remapping. Cache files and media are not copied.</p><p><HelpLink link="sqlite_recovery">SQLite recovery</HelpLink> · <HelpLink link="hydrus_recovery">Hydrus recovery guide</HelpLink></p></Help></div><span className="badge warn">Separate copy only</span></div>
+     <label>New recovery directory</label><div className="row"><input value={output} onChange={e=>storePath("output",e.target.value)} placeholder="A new folder on a healthy drive" disabled={busy||installing||!pathsLoaded}/><button className="btn" onClick={()=>browse("output")} disabled={busy||installing||!pathsLoaded}>Browse parent…</button>{output&&<button className="btn" onClick={()=>storePath("output","")} disabled={busy||installing||!pathsLoaded}>Clear</button>}</div>
+     {pathStatus?.output==="missing_parent"&&<p className="warn small">Destination parent is missing or inaccessible. Select an existing parent folder.</p>}
+     {pathStatus?.output==="exists"&&<p className="warn small">This destination already exists. Choose a new recovery directory to protect existing files.</p>}
      {estimated!=null&&<p className="small muted">Estimated free space needed: {bytes(estimated)} for core databases and sidecars. Optional exports may need additional space. The engine checks actual free space before copying.</p>}
-     <label className="check"><input type="checkbox" checked={exports} onChange={e=>setExports(e.target.checked)} disabled={busy||installing}/> Export readable SHA-256 hashes, local tags and saved sessions.</label>
+     <label className="check"><input type="checkbox" checked={exports} onChange={e=>setExports(e.target.checked)} disabled={busy||installing}/> Export readable metadata (SELECT → CSV / JSONL): SHA-256, local tags and saved sessions.</label>
      <label className="check"><input type="checkbox" checked={forceSpace} onChange={e=>setForceSpace(e.target.checked)} disabled={busy||installing}/> Force anyway if estimated free space is insufficient (advanced)</label>
      {forceSpace&&<div className="notice">Only bypasses the estimate. The destination may fill up and recovery may stop incomplete. Use a destination on a healthy separate drive, not your source drive.</div>}
-     <div className="notice">The engine stages core files and sidecars, salvages into a new candidate and leaves rebuildable cache files at the source. The candidate is never automatically restored.</div>
-     <div><button className="btn" disabled={!canOffline||!output.trim()} onClick={()=>setConfirm(true)}>Recover to new directory</button></div>
+     <div className="notice">Stages core files and sidecars, copies healthy members (SQLite backup API), salvages damaged ones (sqlite3 .recover) and checks the new candidate. Rebuildable caches remain at the source. The candidate is never automatically restored; Hydrus validation is still required.</div>
+     <div><button className="btn" disabled={!canOffline||pathStatus?.output!=="ready"} onClick={()=>setConfirm(true)}>Recover to new directory</button></div>
     </section>
-   </>:<section className="card stack"><h2>Connect to local Hydrus</h2><label>Client API port</label><input value={port} onChange={e=>setPort(e.target.value)} disabled={busy||installing}/><label>Client API access key</label><input type="password" value={key} onChange={e=>setKey(e.target.value)} disabled={busy||installing} placeholder="64 hexadecimal characters"/><p className="muted small">Connects only to 127.0.0.1. The key is not saved or included in reports. No downloads, imports or changes are requested.</p><div><button className="btn primary" disabled={busy||!(/^[a-fA-F0-9]{64}$/).test(key)||!Number.isInteger(Number(port))||Number(port)<1||Number(port)>65535} onClick={checkApi}>Inspect running Hydrus</button></div></section>}
+   </>:<section className="card stack"><div className="row"><h2>Connect to local Hydrus (GET requests)</h2><Help label="About the Client API"><p>Available now: authenticated read-only inventory of a running local client. Requests depend on key permissions.</p><p>Endpoints: <code>GET /api_version</code>, <code>GET /verify_access_key</code>, <code>GET /get_services</code>, <code>GET /manage_database/mr_bones</code>, <code>GET /manage_pages/get_pages</code>, <code>GET /get_files/search_files</code>, and <code>GET /get_files/file_metadata</code> (up to ten sampled files).</p><p>Offline DB files are needed for recovery, saved session history and favorite-search exports. Live writes, repairs or imports are not implemented.</p><p><HelpLink link="hydrus_api">Hydrus Client API</HelpLink></p></Help></div><label>Client API port</label><input value={port} onChange={e=>setPort(e.target.value)} disabled={busy||installing}/><label>Client API access key</label><input type="password" value={key} onChange={e=>setKey(e.target.value)} disabled={busy||installing} placeholder="64 hexadecimal characters"/><p className="muted small">Connects only to 127.0.0.1. The key is not saved or included in reports. No downloads, imports or changes are requested.</p><div><button className="btn primary" disabled={busy||installing||!(/^[a-fA-F0-9]{64}$/).test(key)||!Number.isInteger(Number(port))||Number(port)<1||Number(port)>65535} onClick={checkApi}>Inspect running Hydrus (GET)</button></div></section>}
 
+   <details className="card"><summary>Offline database vs Live Client API</summary><div className="capability-grid"><div><h3>Offline · Hydrus stopped</h3><p><span className="ok">Available:</span> read-only SQLite checks, schema/counts, recovery to a separate copy, exports of readable hashes, local tags, raw sessions and favorites.</p><p><span className="warn">Not available:</span> automatic restore, cache regeneration, database merge and proof of Hydrus usability.</p></div><div><h3>Live API · Hydrus running</h3><p><span className="ok">Available:</span> version, services, counts, open pages, sample metadata (with permissions).</p><p><span className="warn">Not available:</span> SQLite structural checks, repair, live import/write or restoration of saved sessions and favorites.</p></div></div></details>
    {report&&<ReportView report={report}/>}
   </main>
   {confirm&&<div className="overlay" onClick={()=>setConfirm(false)}><section role="dialog" aria-modal="true" className="card dialog stack" onClick={e=>e.stopPropagation()}><h2>Start a separate recovery?</h2><p>Keep the original backup intact. Recovery may take hours, create a large staged copy and produce incomplete data. The new destination must not already exist.</p>{forceSpace&&<p className="warn">Low-space override is enabled. This may leave incomplete output if the destination fills.</p>}<code>{output}</code><div className="row end"><button className="btn" onClick={()=>setConfirm(false)}>Cancel</button><button className="btn primary" onClick={recover}>Create recovery copy</button></div></section></div>}

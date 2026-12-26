@@ -90,11 +90,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result["members"][p.DBS[1]]["counts"]["hashes"],1)
         self.assertEqual(result["members"][p.DBS[3]]["status"],"deferred_rebuildable")
         self.assertEqual(result["members"][p.DBS[0]]["saved_search_session_records"]["json_dumps"]["81"],1)
+        def stable(report):
+            for row in report["members"].values():
+                row.pop("integrity_elapsed_ms", None)
+                row.pop("metadata_elapsed_ms", None)
+            return report
         for workers in (2,3):
-            self.assertEqual(result,p.inspect(self.source,offline_confirmed=True,workers=workers))
+            self.assertEqual(stable(result),stable(p.inspect(self.source,offline_confirmed=True,workers=workers)))
         self.assertEqual(before,digests(self.source))
         with self.assertRaises(ValueError): p.inspect(self.source)
         with self.assertRaises(ValueError): p.recover(self.source,self.source/"child",offline_confirmed=True)
+
+    def test_targeted_cli_and_cache_only_leave_source_unchanged(self):
+        cache=self.source/p.DBS[3]
+        create_db(cache,"CREATE TABLE file_maintenance_jobs(id integer); CREATE INDEX maintenance_id ON file_maintenance_jobs(id);")
+        before=digests(self.source)
+        trace='v652, 2026-12-16 03:46:27:\nDatabaseError: database disk image is malformed\n  File "hydrus\\client\\db\\ClientDBFilesMaintenance.py", line 260, in ClearJobs'
+        resolved=p.call("resolve-check",self.source,"--offline-confirmed",key=trace)
+        candidate=resolved["candidates"][0]
+        self.assertEqual(candidate["database"],p.DBS[3])
+        self.assertTrue(candidate["autoQueue"])
+        targets=[{"database":candidate["database"],"table":candidate["table"]}]*2
+        report=p.call("inspect-targets",self.source,"--offline-confirmed",key=json.dumps(targets))
+        self.assertEqual(len(report["members"]),1)
+        self.assertEqual(report["members"]["client.caches.db · file_maintenance_jobs"]["status"],"partial_ok")
+        cache_report=p.call("inspect",self.source,"--offline-confirmed","--full","--database",p.DBS[3])
+        self.assertEqual(cache_report["members"][p.DBS[3]]["status"],"ok")
+        self.assertTrue(all(cache_report["members"][n]["status"]=="not_selected" for n in p.DBS[:3]))
+        with self.assertRaises(ValueError):
+            p.call("resolve-check",self.source,"--offline-confirmed",key="PRAGMA integrity_check('file_maintenance_jobs'); DELETE FROM file_maintenance_jobs")
+        self.assertEqual(before,digests(self.source))
 
     def test_recover_intact_and_exports_no_ptr_or_credentials(self):
         before=digests(self.source); output=self.root/"recovered"

@@ -121,7 +121,7 @@ fn parallel_inspection_uses_independent_workers_and_same_report() {
     let peak = Arc::new(AtomicBool::new(false));
     let peak_seen = peak.clone();
     let job = Job::new(Arc::new(AtomicBool::new(false)), move |p| {
-        if p.status.as_deref() == Some("checking") && p.message.contains("Quick integrity check") {
+        if p.status.as_deref() == Some("checking") && p.message.contains("PRAGMA quick_check(50)") {
             let (lock, cv) = &*events;
             let mut count = lock.lock().unwrap();
             *count += 1;
@@ -152,7 +152,14 @@ fn parallel_inspection_uses_independent_workers_and_same_report() {
         peak.load(Ordering::SeqCst),
         "three independent checks must start"
     );
-    assert_eq!(serial, parallel);
+    let stable = |mut report: serde_json::Value| {
+        for row in report["members"].as_object_mut().unwrap().values_mut() {
+            row.as_object_mut().unwrap().remove("integrity_elapsed_ms");
+            row.as_object_mut().unwrap().remove("metadata_elapsed_ms");
+        }
+        report
+    };
+    assert_eq!(stable(serial), stable(parallel));
     for (i, n) in ["client.db", "client.master.db", "client.mappings.db"]
         .iter()
         .enumerate()

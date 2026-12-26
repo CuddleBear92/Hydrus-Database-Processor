@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod report;
 use hydrus_portable::log::OperationLog;
 use hydrus_recovery::{InspectRequest, Job, RecoverRequest, Result as RecoveryResult};
 use serde_json::Value;
@@ -17,6 +18,7 @@ use tauri::{path::BaseDirectory, Emitter, Manager, State};
 
 #[derive(Default)]
 struct Running(Mutex<Option<Arc<AtomicBool>>>);
+struct PortableData(PathBuf);
 async fn task(
     app: tauri::AppHandle,
     name: &'static str,
@@ -38,7 +40,13 @@ async fn task(
     let progress_log = log.clone();
     let sampled = Mutex::new(HashMap::<String, Instant>::new());
     let started = Instant::now();
+    let started_at = report::unix_ms();
+    let phases = Arc::new(Mutex::new(report::Phases::default()));
+    let progress_phases = phases.clone();
     let job = Job::new(flag.clone(), move |p| {
+        if let Ok(mut phases) = progress_phases.lock() {
+            phases.observe(&p, started.elapsed().as_millis() as u64);
+        }
         let mut counts = String::new();
         let bytes = p.bytes_done.zip(p.bytes_total);
         let pages = p.pages_done.zip(p.pages_total);
@@ -98,9 +106,14 @@ async fn task(
         let _ = progress_app.emit("recovery-progress", p);
     });
     let result = tauri::async_runtime::spawn_blocking(move || run(job)).await;
-    let result = result
+    let mut result = result
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
+    if let Ok(result) = &mut result {
+        if let Ok(phases) = phases.lock() {
+            phases.add_to(result, preview_number(), started_at, started, name);
+        }
+    }
     match &result {
         Ok(report) => {
             let status = report
@@ -231,7 +244,11 @@ fn open_log_folder(log: State<'_, OperationLog>) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-async fn inspect(app: tauri::AppHandle, request: InspectRequest) -> Result<Value, String> {
+async fn inspect(
+    app: tauri::AppHandle,
+    request: InspectRequest,
+    databases: Option<Vec<String>>,
+) -> Result<Value, String> {
     let detail = format!(
         "{} integrity check | workers {} | SQLite cache budget {} MiB",
         if request.parallel_tables {
@@ -244,8 +261,38 @@ async fn inspect(app: tauri::AppHandle, request: InspectRequest) -> Result<Value
         request.workers,
         request.cache_mib
     );
-    task(app, "Offline inspection", detail, move |job| {
-        hydrus_recovery::inspect(request, &job)
+    task(
+        app,
+        "Offline inspection",
+        detail,
+        move |job| match databases {
+            Some(names) => hydrus_recovery::inspect_selected(request, names, &job),
+            None => hydrus_recovery::inspect(request, &job),
+        },
+    )
+    .await
+}
+#[tauri::command]
+async fn resolve_check_targets(
+    app: tauri::AppHandle,
+    request: hydrus_recovery::ResolveRequest,
+) -> Result<Value, String> {
+    task(
+        app,
+        "Schema lookup",
+        "Read-only SQLite schema; pasted content is not logged".into(),
+        move |job| hydrus_recovery::resolve_check_targets(request, &job),
+    )
+    .await
+}
+#[tauri::command]
+async fn inspect_targets(
+    app: tauri::AppHandle,
+    request: hydrus_recovery::TargetRequest,
+) -> Result<Value, String> {
+    let detail = format!("{} selected table checks (partial)", request.targets.len());
+    task(app, "Targeted inspection", detail, move |job| {
+        hydrus_recovery::inspect_targets(request, &job)
     })
     .await
 }
@@ -349,12 +396,103 @@ fn preview_version() -> u64 {
     preview_number()
 }
 #[tauri::command]
-async fn check_update() -> Result<hydrus_portable::UpdateStatus, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        hydrus_portable::check(preview_number(), update_asset()).map_err(|e| e.to_string())
+async fn check_update(
+    data: State<'_, PortableData>,
+) -> Result<hydrus_portable::UpdateStatus, String> {
+    let data = data.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match hydrus_portable::check(preview_number(), update_asset()) {
+            Ok(status) => {
+                // Changelog display works offline; cached metadata can never authorize installation.
+                if !status.releases.is_empty() {
+                    let _ = hydrus_portable::preferences::save_history(&data, &status.releases);
+                }
+                Ok(status)
+            }
+            Err(error) => {
+                let releases =
+                    hydrus_portable::preferences::load_history(&data).unwrap_or_default();
+                if releases.is_empty() {
+                    return Err(error.to_string());
+                }
+                Ok(hydrus_portable::UpdateStatus {
+                    available: None,
+                    releases,
+                    cached: true,
+                })
+            }
+        }
     })
     .await
     .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn load_release_history(
+    data: State<'_, PortableData>,
+) -> Result<Vec<hydrus_portable::ReleaseEntry>, String> {
+    hydrus_portable::preferences::load_history(&data.0).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn load_paths(
+    data: State<'_, PortableData>,
+) -> Result<hydrus_portable::preferences::Paths, String> {
+    hydrus_portable::preferences::load_paths(&data.0).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn save_paths(
+    data: State<'_, PortableData>,
+    paths: hydrus_portable::preferences::Paths,
+) -> Result<(), String> {
+    hydrus_portable::preferences::save_paths(&data.0, &paths).map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn validate_paths(
+    paths: hydrus_portable::preferences::Paths,
+) -> Result<hydrus_portable::preferences::PathStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || paths.status())
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn open_release(number: u64) -> Result<(), String> {
+    if number == 0 {
+        return Err("Invalid preview number".into());
+    }
+    let url = format!(
+        "https://github.com/CuddleBear92/Hydrus-Database-Processor/releases/tag/preview-{number}"
+    );
+    open_public_url(&url)
+}
+#[tauri::command]
+fn open_help_link(link: String) -> Result<(), String> {
+    let url = match link.as_str() {
+        "sqlite" => "https://www.sqlite.org/pragma.html#pragma_integrity_check",
+        "sqlite_recovery" => "https://www.sqlite.org/recovery.html",
+        "hydrus_recovery" => "https://hydrusnetwork.github.io/hydrus/help_my_db_is_broke.html",
+        "hydrus_api" => "https://hydrusnetwork.github.io/hydrus/client_api.html",
+        _ => return Err("Unknown help link".into()),
+    };
+    open_public_url(url)
+}
+#[tauri::command]
+fn open_diagnostic_link(url: String) -> Result<(), String> {
+    if !hydrus_recovery::diagnostic_source_link(&url) {
+        return Err("Unknown diagnostic evidence link".into());
+    }
+    open_public_url(&url)
+}
+fn open_public_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    std::process::Command::new(program)
+        .arg(url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle, number: u64) -> Result<(), String> {
@@ -369,7 +507,14 @@ async fn install_update(app: tauri::AppHandle, number: u64) -> Result<(), String
     }
     let log = app.state::<OperationLog>().inner().clone();
     log_event(&app, &log, &format!("START update to Preview {number}"));
+    let update_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let progress = |done: u64, total: u64| {
+            let _ = update_app.emit(
+                "update-download",
+                serde_json::json!({"done":done,"total":total}),
+            );
+        };
         let update = hydrus_portable::check(preview_number(), update_asset())
             .map_err(|e| e.to_string())?
             .available
@@ -385,7 +530,7 @@ async fn install_update(app: tauri::AppHandle, number: u64) -> Result<(), String
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let root =
                 hydrus_portable::windows_root(&exe).ok_or("Portable installation not found.")?;
-            hydrus_portable::install_windows(&root, preview_number(), &update)
+            hydrus_portable::install_windows(&root, preview_number(), &update, progress)
                 .map_err(|e| e.to_string())
         }
         #[cfg(target_os = "linux")]
@@ -393,7 +538,7 @@ async fn install_update(app: tauri::AppHandle, number: u64) -> Result<(), String
             let image = std::env::var_os("APPIMAGE")
                 .map(PathBuf::from)
                 .ok_or("Updates require the portable AppImage.")?;
-            hydrus_portable::install_linux(&image, preview_number(), &update)
+            hydrus_portable::install_linux(&image, preview_number(), &update, progress)
                 .map_err(|e| e.to_string())
         }
         #[cfg(not(any(windows, target_os = "linux")))]
@@ -466,6 +611,7 @@ fn main() {
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows[0].create = false;
     tauri::Builder::default()
+        .manage(PortableData(data.clone()))
         .setup(move |app| {
             // Config dataDirectory only accepts paths relative to OS app data.
             // The explicit builder accepts the absolute portable directory.
@@ -479,6 +625,8 @@ fn main() {
         .manage(log)
         .invoke_handler(tauri::generate_handler![
             inspect,
+            resolve_check_targets,
+            inspect_targets,
             recover,
             api_inspect,
             cancel,
@@ -487,6 +635,13 @@ fn main() {
             preview_version,
             check_update,
             install_update,
+            load_paths,
+            load_release_history,
+            save_paths,
+            validate_paths,
+            open_release,
+            open_help_link,
+            open_diagnostic_link,
             log_status,
             open_log_folder
         ])

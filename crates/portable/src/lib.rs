@@ -32,6 +32,8 @@ struct Release {
     draft: bool,
     prerelease: bool,
     body: Option<String>,
+    name: Option<String>,
+    published_at: Option<String>,
     assets: Vec<Asset>,
 }
 #[derive(Deserialize)]
@@ -101,21 +103,69 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
+/// Display-only metadata; update authorization always uses a fresh HTTPS check.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct ReleaseEntry {
+    pub number: u64,
+    pub title: String,
+    pub date: Option<String>,
+    pub notes: String,
+}
+fn history(releases: &[Release]) -> Vec<ReleaseEntry> {
+    let mut entries: Vec<_> = releases
+        .iter()
+        .filter_map(|r| {
+            if r.draft || !r.prerelease {
+                return None;
+            }
+            let number = parse_preview(&r.tag_name)?;
+            Some(ReleaseEntry {
+                number,
+                title: r
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&r.tag_name)
+                    .chars()
+                    .take(256)
+                    .collect(),
+                date: r
+                    .published_at
+                    .as_deref()
+                    .map(|s| s.chars().take(64).collect()),
+                notes: r
+                    .body
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(32000)
+                    .collect(),
+            })
+        })
+        .collect();
+    entries.sort_unstable_by_key(|r| std::cmp::Reverse(r.number));
+    entries.dedup_by_key(|r| r.number);
+    entries
+}
+
 #[derive(Serialize)]
 pub struct UpdateStatus {
     pub available: Option<Update>,
-    pub installed_notes: String,
+    pub releases: Vec<ReleaseEntry>,
+    pub cached: bool,
 }
+
 pub fn check(installed: u64, asset: &str) -> Result<UpdateStatus> {
     if installed == 0 {
         return Ok(UpdateStatus {
             available: None,
-            installed_notes: String::new(),
+            releases: Vec::new(),
+            cached: false,
         });
     }
     let response = client()?
         .get(format!(
-            "https://api.github.com/repos/{REPO}/releases?per_page=20"
+            "https://api.github.com/repos/{REPO}/releases?per_page=50"
         ))
         .send()?
         .error_for_status()?;
@@ -125,26 +175,27 @@ pub fn check(installed: u64, asset: &str) -> Result<UpdateStatus> {
         return Err("Release metadata exceeds limit".into());
     }
     let releases: Vec<Release> = serde_json::from_slice(&body)?;
-    let installed_notes = releases
-        .iter()
-        .find(|r| !r.draft && parse_preview(&r.tag_name) == Some(installed))
-        .and_then(|r| r.body.as_deref())
-        .unwrap_or_default()
-        .chars()
-        .take(32000)
-        .collect();
+    let history = history(&releases);
     Ok(UpdateStatus {
         available: select(releases, installed, asset),
-        installed_notes,
+        releases: history,
+        cached: false,
     })
 }
 
-fn verify_to(mut source: impl Read, mut output: impl Write, update: &Update) -> Result<()> {
+fn verify_to(
+    mut source: impl Read,
+    mut output: impl Write,
+    update: &Update,
+    progress: impl Fn(u64, u64),
+) -> Result<()> {
     if update.size == 0 || update.size > LIMIT {
         return Err("Invalid package size".into());
     }
     let mut hash = Sha256::new();
     let mut remaining = update.size;
+    let mut next_progress = 0;
+    progress(0, update.size);
     let mut buf = [0u8; 65536];
     while remaining > 0 {
         let max = remaining.min(buf.len() as u64) as usize;
@@ -155,6 +206,11 @@ fn verify_to(mut source: impl Read, mut output: impl Write, update: &Update) -> 
         hash.update(&buf[..n]);
         output.write_all(&buf[..n])?;
         remaining -= n as u64;
+        let done = update.size - remaining;
+        if done >= next_progress || remaining == 0 {
+            progress(done, update.size);
+            next_progress = done + 1024 * 1024;
+        }
     }
     if source.read(&mut buf[..1])? != 0
         || !hex::encode(hash.finalize()).eq_ignore_ascii_case(&update.digest)
@@ -165,7 +221,7 @@ fn verify_to(mut source: impl Read, mut output: impl Write, update: &Update) -> 
     Ok(())
 }
 
-fn download(update: &Update, dest: &Path) -> Result<()> {
+fn download(update: &Update, dest: &Path, progress: impl Fn(u64, u64)) -> Result<()> {
     // The URL is constructed from the hard-coded repository and selected numeric version.
     let url = format!(
         "https://github.com/{REPO}/releases/download/preview-{}/{}",
@@ -173,7 +229,7 @@ fn download(update: &Update, dest: &Path) -> Result<()> {
     );
     let response = client()?.get(url).send()?.error_for_status()?;
     let mut file = File::create(dest)?;
-    verify_to(response, &mut file, update)?;
+    verify_to(response, &mut file, update, progress)?;
     file.sync_all()?;
     Ok(())
 }
@@ -237,7 +293,12 @@ pub fn windows_root(exe: &Path) -> Option<PathBuf> {
         .then(|| root.to_path_buf())
 }
 
-pub fn install_windows(root: &Path, installed: u64, update: &Update) -> Result<()> {
+pub fn install_windows(
+    root: &Path,
+    installed: u64,
+    update: &Update,
+    progress: impl Fn(u64, u64),
+) -> Result<()> {
     if update.asset != WINDOWS_ZIP
         || active_version(root)? != installed
         || update.number <= installed
@@ -247,7 +308,7 @@ pub fn install_windows(root: &Path, installed: u64, update: &Update) -> Result<(
     let versions = root.join("versions");
     let temp = tempfile::tempdir_in(&versions)?;
     let archive = temp.path().join("package.zip");
-    download(update, &archive)?;
+    download(update, &archive, progress)?;
     let payload = temp.path().join("payload");
     extract_windows(&archive, &payload, update.number)?;
     let target = versions.join(update.number.to_string());
@@ -263,7 +324,12 @@ pub fn install_windows(root: &Path, installed: u64, update: &Update) -> Result<(
 }
 
 #[cfg(unix)]
-pub fn install_linux(image: &Path, installed: u64, update: &Update) -> Result<()> {
+pub fn install_linux(
+    image: &Path,
+    installed: u64,
+    update: &Update,
+    progress: impl Fn(u64, u64),
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if update.asset != LINUX_IMAGE
         || update.number <= installed
@@ -280,7 +346,7 @@ pub fn install_linux(image: &Path, installed: u64, update: &Update) -> Result<()
     let parent = image.parent().ok_or("Missing AppImage parent")?;
     let temp = tempfile::tempdir_in(parent)?;
     let new = temp.path().join("new.AppImage");
-    download(update, &new)?;
+    download(update, &new, progress)?;
     fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
     // Preserve one rollback image, then atomically replace the currently running pathname.
     let backup = image.with_extension("AppImage.previous");
@@ -306,6 +372,25 @@ mod tests {
         assert_eq!(update.notes, "Readable notes");
     }
     #[test]
+    fn release_history_is_sorted_numeric_and_display_only() {
+        let releases: Vec<Release> = serde_json::from_value(serde_json::json!([
+            {"tag_name":"preview-9","draft":false,"prerelease":true,"assets":[]},
+            {"tag_name":"preview-11","draft":true,"prerelease":true,"assets":[]},
+            {"tag_name":"preview-12","draft":false,"prerelease":false,"assets":[]},
+            {"tag_name":"unrelated","draft":false,"prerelease":true,"assets":[]},
+            {"tag_name":"preview-10","draft":false,"prerelease":true,"name":"Title","published_at":"2026-12-26T12:00:00Z","body":"**Notes**","assets":[]}
+        ])).unwrap();
+        let entries = history(&releases);
+        assert_eq!(
+            entries.iter().map(|r| r.number).collect::<Vec<_>>(),
+            vec![10, 9]
+        );
+        assert_eq!(entries[0].title, "Title");
+        assert_eq!(entries[0].date.as_deref(), Some("2026-12-26T12:00:00Z"));
+        assert_eq!(entries[0].notes, "**Notes**");
+        assert!(select(releases, 9, WINDOWS_ZIP).is_none());
+    }
+    #[test]
     fn rejects_truncated_extended_and_changed_downloads() {
         let update = Update {
             number: 7,
@@ -315,9 +400,16 @@ mod tests {
             digest: hex::encode(Sha256::digest(b"abc")),
         };
         for bytes in [b"ab".as_slice(), b"abcd", b"xyz"] {
-            assert!(verify_to(bytes, Vec::new(), &update).is_err());
+            assert!(verify_to(bytes, Vec::new(), &update, |_, _| {}).is_err());
         }
-        assert!(verify_to(b"abc".as_slice(), Vec::new(), &update).is_ok());
+        let progress = std::cell::RefCell::new(Vec::new());
+        assert!(
+            verify_to(b"abc".as_slice(), Vec::new(), &update, |done, total| {
+                progress.borrow_mut().push((done, total))
+            })
+            .is_ok()
+        );
+        assert_eq!(*progress.borrow(), vec![(0, 3), (3, 3)]);
     }
     #[test]
     fn zip_extraction_is_fixed_to_the_selected_version_and_required_files() {
@@ -355,3 +447,4 @@ mod tests {
 }
 
 pub mod log;
+pub mod preferences;

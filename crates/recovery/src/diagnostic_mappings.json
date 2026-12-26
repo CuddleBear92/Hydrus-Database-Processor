@@ -1,0 +1,13 @@
+[
+  {
+    "version": 652,
+    "module": "ClientDBFilesMaintenance.py",
+    "function": "ClearJobs",
+    "line": 260,
+    "database": "client.caches.db",
+    "table": "file_maintenance_jobs",
+    "source": "https://github.com/hydrusnetwork/hydrus/blob/v652/hydrus/client/db/ClientDBFilesMaintenance.py#L260",
+    "schema": "https://github.com/hydrusnetwork/hydrus/blob/v652/hydrus/client/db/ClientDBFilesMaintenanceQueue.py#L26-L40",
+    "reason": "ClearJobs deletes completed file maintenance jobs from the external_caches database."
+  }
+]

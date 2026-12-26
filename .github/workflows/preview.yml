@@ -64,6 +64,8 @@ jobs:
           export HYDRUS_SQLITE_TOOL="${{ github.workspace }}/${{ matrix.sqlite }}"
           python -m unittest discover -s tests -p test_native_processor.py -v
       - run: npm ci
+      - name: Verify report filename formatting
+        run: node --experimental-strip-types tests/report-filename.test.mjs
       - name: Build and package Tauri desktop
         run: npm run tauri -- build ${{ matrix.build_flags }}
       - name: Assemble portable test build

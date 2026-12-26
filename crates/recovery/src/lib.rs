@@ -1,5 +1,6 @@
 //! Hydrus copy-first recovery engine, independent of Tauri or any UI.
 mod read_coverage;
+mod targeted;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use read_coverage::{Coverage, TrackingVfs};
 use rusqlite::{params, types::ValueRef, Connection, OpenFlags, Row};
@@ -18,6 +19,9 @@ use std::{
     },
     thread,
     time::{Duration, Instant, SystemTime},
+};
+pub use targeted::{
+    diagnostic_source_link, inspect_targets, resolve_check_targets, ResolveRequest, TargetRequest,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -318,7 +322,11 @@ fn reader(path: &Path, job: &Job, immutable: bool) -> Result<Connection> {
     }
     c.busy_timeout(Duration::from_secs(2))?;
     c.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
-    let heartbeat = job.for_database(&path.file_name().unwrap_or_default().to_string_lossy());
+    let heartbeat = if job.database.is_some() {
+        job.clone()
+    } else {
+        job.for_database(&path.file_name().unwrap_or_default().to_string_lossy())
+    };
     let mut last = Instant::now();
     let mut instructions = 0u64;
     c.progress_handler(10000, Some(move || {
@@ -384,7 +392,7 @@ fn parallel_integrity(
 ) -> Result<Vec<String>> {
     let cache_kib = (options.cache_mib * 1024 / (options.workers + 1)) as i64;
     db.pragma_update(None, "cache_size", -cache_kib)?;
-    job.say("Parallel integrity · whole-file quick check");
+    job.say("Parallel integrity · PRAGMA quick_check(50)");
     let quick = integrity(db, false)?;
     job.check()?;
     if !ok(&quick) {
@@ -418,7 +426,7 @@ fn parallel_integrity(
                     let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    worker_job.say(format!("Checking table and indexes: {name}"));
+                    worker_job.say(format!("Checking table and indexes: SELECT integrity_check FROM pragma_integrity_check(?1), table {name}"));
                     // Bound table names as values, never interpolate an untrusted schema.
                     let result = (|| -> Result<Vec<String>> {
                         let mut stmt =
@@ -582,7 +590,9 @@ fn describe(db: &Connection, name: &str, root: &Path, job: &Job) -> Result<Value
             ("json_dumps_hashed", "105,106,107"),
         ] {
             if names.contains(t) {
-                job.say(format!("Counting saved session records: {t}"));
+                job.say(format!(
+                    "Counting saved session records (SELECT count(*)): {t}"
+                ));
                 let counts=query(db,&format!("SELECT dump_type,count(*) FROM {t} WHERE dump_type IN ({types}) GROUP BY dump_type"),|r|Ok((r.get::<_,i64>(0)?.to_string(),r.get::<_,i64>(1)?)));
                 job.check()?;
                 report["saved_search_session_records"][t] = counts
@@ -629,7 +639,7 @@ fn describe(db: &Connection, name: &str, root: &Path, job: &Job) -> Result<Value
     };
     for t in selected {
         job.check()?;
-        job.say(format!("Counting {name}: {t}"));
+        job.say(format!("Counting {name} (SELECT count(*)): {t}"));
         let n = scalar(db, &format!("SELECT count(*) FROM {}", ident(&t)));
         job.check()?;
         report["counts"][t] = n.map(|n| json!(n)).unwrap_or(Value::Null);
@@ -651,6 +661,13 @@ fn merge(target: &mut Value, source: Value) {
     }
 }
 pub fn inspect(req: InspectRequest, job: &Job) -> Result<Value> {
+    inspect_selected(req, CORE.iter().map(|name| name.to_string()).collect(), job)
+}
+pub fn inspect_selected(req: InspectRequest, databases: Vec<String>, job: &Job) -> Result<Value> {
+    let selected: BTreeSet<_> = databases.iter().map(String::as_str).collect();
+    if selected.is_empty() || selected.iter().any(|name| !DBS.contains(name)) {
+        return Err("Select at least one standard Hydrus database file.".into());
+    }
     if !req.offline_confirmed {
         return Err("Confirm Hydrus is shut down for this database set.".into());
     }
@@ -671,6 +688,7 @@ pub fn inspect(req: InspectRequest, job: &Job) -> Result<Value> {
             req.workers.clamp(1, 3)
         },
         parallel,
+        &selected,
         job,
     )
 }
@@ -680,6 +698,7 @@ fn inspect_set(
     staged: bool,
     workers: usize,
     parallel: Option<ParallelCheck>,
+    selected: &BTreeSet<&str>,
     job: &Job,
 ) -> Result<Value> {
     job.say("Reading source file inventory");
@@ -690,25 +709,48 @@ fn inspect_set(
         .map(|(_, s)| s.len)
         .sum();
     let mut result = json!({"staged_core_bytes":staged_core_bytes,"format":1,"mode":"offline-inspection","check":if parallel.is_some(){"parallel_integrity_check"}else if full{"integrity_check"}else{"quick_check"},"sqlite_version":rusqlite::version(),"members":{},"source_bytes":before.values().map(|s|s.len).sum::<u64>(),"missing_required":CORE.iter().filter(|n|!before.contains_key(**n)).collect::<Vec<_>>(),"warning":WARNING});
+    if selected != &CORE.into_iter().collect() {
+        result["selected_databases"] = json!(selected);
+        result["missing_required"] = json!(selected
+            .iter()
+            .filter(|n| !before.contains_key(**n))
+            .collect::<Vec<_>>());
+        result["warning"] = json!("Only selected database files were checked. SQLite checks cannot establish Hydrus usability or absence of data loss.");
+    }
+    result["command"] = json!(if parallel.is_some() {
+        "PRAGMA quick_check(50); SELECT integrity_check FROM pragma_integrity_check(?1) (bound table name)"
+    } else if full {
+        "PRAGMA integrity_check(50)"
+    } else {
+        "PRAGMA quick_check(50)"
+    });
     if let Some(p) = parallel {
         result["parallel_workers"] = json!(p.workers);
         result["sqlite_cache_mib"] = json!(p.cache_mib);
     }
     job.say(format!(
-        "Found {} core database files; using {workers} concurrent file checks.",
-        CORE.iter().filter(|n| before.contains_key(**n)).count()
+        "Found {} selected database files; using {workers} concurrent file checks.",
+        selected.iter().filter(|n| before.contains_key(**n)).count()
     ));
     let mut queued = Vec::new();
     for name in DBS {
-        if name == DBS[3]
+        if !selected.contains(name)
             || !before.contains_key(name)
             || (!staged
                 && SIDECARS
                     .iter()
                     .any(|suffix| before.contains_key(&format!("{name}{suffix}"))))
         {
-            result["members"][name] =
-                inspect_member(root, &before, full, staged, name, parallel, job)?;
+            result["members"][name] = inspect_member(
+                root,
+                &before,
+                full,
+                staged,
+                name,
+                parallel,
+                selected.contains(name),
+                job,
+            )?;
         } else {
             let size = human_size(before[name].len);
             job.for_database(name)
@@ -735,7 +777,7 @@ fn inspect_set(
                     };
                     rows.push((
                         name,
-                        inspect_member(root, before, full, staged, name, parallel, job)?,
+                        inspect_member(root, before, full, staged, name, parallel, true, job)?,
                     ));
                 }
                 Ok(rows)
@@ -777,7 +819,7 @@ fn inspect_set(
                 for state in ["current", "deleted"] {
                     let t = format!("{state}_mappings_{id}");
                     if names.contains(&t) {
-                        local_job.say(format!("Counting local mappings: {t}"));
+                        local_job.say(format!("Counting local mappings (SELECT count(*)): {t}"));
                         let n = scalar(&db, &format!("SELECT count(*) FROM {}", ident(&t)));
                         job.check()?;
                         counts.insert(t, n.map(|n| json!(n)).unwrap_or(Value::Null));
@@ -811,6 +853,7 @@ fn inspect_member(
     staged: bool,
     name: &str,
     parallel: Option<ParallelCheck>,
+    selected: bool,
     job: &Job,
 ) -> Result<Value> {
     let job = job.for_database(name);
@@ -821,12 +864,14 @@ fn inspect_member(
         .filter(|n| before.contains_key(n))
         .collect();
     let mut row = json!({"bytes":before.get(name).map(|s|s.len).unwrap_or(0),"sidecars":sidecars});
-    row["status"] = json!(if name == DBS[3] {
+    row["status"] = json!(if !selected && name == DBS[3] {
         if before.contains_key(name) {
             "deferred_rebuildable"
         } else {
             "missing_rebuildable"
         }
+    } else if !selected {
+        "not_selected"
     } else if !before.contains_key(name) {
         "missing"
     } else if !sidecars.is_empty() && !staged {
@@ -836,14 +881,14 @@ fn inspect_member(
     });
     if row["status"] == "checking" {
         job.say(format!(
-            "{} · {} check",
+            "{} · {}",
             name,
             if parallel.is_some() {
-                "Parallel integrity"
+                "Parallel integrity (PRAGMA quick_check(50), then per-table checks)"
             } else if full {
-                "Full integrity"
+                "Full integrity (PRAGMA integrity_check(50))"
             } else {
-                "Quick integrity"
+                "Quick check (PRAGMA quick_check(50))"
             }
         ));
         let path = root.join(name);
@@ -877,6 +922,7 @@ fn inspect_member(
                         "Reading unique SQLite pages (read coverage, not integrity completion).",
                     );
                 }
+                let integrity_started = Instant::now();
                 let checks = with_coverage_samples(&check_job, || {
                     if let Some(options) = parallel {
                         parallel_integrity(&path, &db, options, &check_job)
@@ -884,6 +930,7 @@ fn inspect_member(
                         integrity(&db, full)
                     }
                 });
+                row["integrity_elapsed_ms"] = json!(integrity_started.elapsed().as_millis() as u64);
                 match checks {
                     Ok(checks) => {
                         row["status"] = json!(if ok(&checks) {
@@ -907,6 +954,7 @@ fn inspect_member(
                 }
                 // Metadata reads use the ordinary native VFS; do not count
                 // them as integrity coverage or impose experimental constraints.
+                let metadata_started = Instant::now();
                 let metadata = if check_job.vfs.is_some() {
                     drop(db);
                     reader(&path, &job, !staged)
@@ -921,6 +969,7 @@ fn inspect_member(
                         row["metadata_error"] = json!(e.to_string());
                     }
                 }
+                row["metadata_elapsed_ms"] = json!(metadata_started.elapsed().as_millis() as u64);
             }
             Err(e) => {
                 job.check()?;
@@ -1129,7 +1178,7 @@ fn export_priority(addresses: &BTreeMap<&str, PathBuf>, export: &Path, job: &Job
     let mut statuses = json!({});
     for name in ["sha256", "local_tags", "saved_queries_and_sessions"] {
         let mut item = json!({"rows":0,"status":"incomplete"});
-        job.say(format!("Exporting {name}"));
+        job.say(format!("Exporting {name} (read-only SELECT)"));
         let result = (|| -> Result<()> {
             fn inc(item: &mut Value, k: &str) {
                 item[k] = json!(item[k].as_u64().unwrap_or(0) + 1)
@@ -1376,7 +1425,7 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
     let result = (|| -> Result<()> {
         for n in &staged_names {
             let copy_job = job.for_database(n);
-            copy_job.mark("copying", format!("Staging {n}"));
+            copy_job.mark("copying", format!("Staging {n} (file copy)"));
             copy_member(&source.join(n), &stage.join(n), &copy_job)?;
             copy_job.mark("staged", format!("Staged {n}"));
         }
@@ -1387,7 +1436,15 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
         }
         report["status"] = json!("staged");
         write_report(&report_path, &report)?;
-        let diag = inspect_set(&stage, true, true, 1, None, job)?;
+        let diag = inspect_set(
+            &stage,
+            true,
+            true,
+            1,
+            None,
+            &CORE.into_iter().collect(),
+            job,
+        )?;
         report["staged_inspection"] = diag;
         for name in CORE {
             job.check()?;
@@ -1402,11 +1459,11 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
                 let work = (|| -> Result<()> {
                     if row["source_status"] == "ok" {
                         row["method"] = json!("backup");
-                        job.say(format!("Backing up intact {name}"));
+                        job.say(format!("Backing up intact {name} (SQLite backup API)"));
                         backup(&src, &dst, &job)?;
                     } else {
                         row["method"] = json!("sqlite_recover");
-                        job.say(format!("Salvaging damaged {name}; may take a long time"));
+                        job.say(format!("Salvaging damaged {name} (sqlite3 .recover --ignore-freelist); may take a long time"));
                         salvage(
                             &src,
                             &dst,
@@ -1416,7 +1473,9 @@ pub fn recover(req: RecoverRequest, sqlite_tool: &Path, job: &Job) -> Result<Val
                         )?;
                     }
                     let db = reader(&dst, &job, true)?;
-                    job.say(format!("Validating candidate: {name}"));
+                    job.say(format!(
+                        "Validating candidate: {name} (PRAGMA integrity_check(50))"
+                    ));
                     let checks = integrity(&db, true)?;
                     row["status"] = json!(if ok(&checks) {
                         "sqlite_ok"
@@ -1528,7 +1587,7 @@ fn api_get(
 ) -> Result<Value> {
     job.check()?;
     job.say(format!(
-        "Client API: {}",
+        "Client API: GET {}",
         path.split('?').next().unwrap_or("")
     ));
     let response = match client
