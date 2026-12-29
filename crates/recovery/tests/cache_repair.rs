@@ -51,6 +51,7 @@ fn request(source: &Path, output: &Path) -> CacheRepairRequest {
         source: source.into(),
         output: output.into(),
         offline_confirmed: true,
+        advanced_repair: false,
     }
 }
 
@@ -238,4 +239,97 @@ fn linked_directories_and_files_are_refused() {
     fs::rename(source.join(CACHE), &actual).unwrap();
     symlink(&actual, source.join(CACHE)).unwrap();
     assert!(repair_cache(request(&source, &temp.path().join("out")), &Job::silent()).is_err());
+}
+
+
+fn append_orphan_page(path: &Path) {
+    let mut damaged = fs::read(path).unwrap();
+    let size = u16::from_be_bytes(damaged[16..18].try_into().unwrap()) as usize;
+    let size = if size == 1 { 65536 } else { size };
+    let count = u32::try_from(damaged.len() / size).unwrap();
+    damaged[28..32].copy_from_slice(&(count + 1).to_be_bytes());
+    damaged.resize(damaged.len() + size, 0);
+    fs::write(path, damaged).unwrap();
+}
+
+#[test]
+fn advanced_repair_rebuilds_fts_and_compacts_only_recognized_orphan_page() {
+    let (temp, source) = fixture();
+    let path = source.join(CACHE);
+    fs::remove_file(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE synthetic_cache_fts USING fts4( subtag );
+         INSERT INTO synthetic_cache_fts (docid, subtag) VALUES(101,'alpha'),(102,'beta');
+         DELETE FROM synthetic_cache_fts_segdir;"
+    ).unwrap();
+    drop(db);
+    append_orphan_page(&path);
+    let before = fs::read(&path).unwrap();
+    let old = checks(&path);
+    assert!(old.iter().any(|s| s.contains("malformed inverted index")), "{old:?}");
+    assert!(old.iter().any(|s| s.contains("never used")), "{old:?}");
+    let output = temp.path().join("advanced");
+    let mut req = request(&source, &output);
+    req.advanced_repair = true;
+    let report = repair_cache(req, &Job::silent()).unwrap();
+    assert_eq!(report["status"], "candidate_needs_hydrus_validation", "{report}");
+    assert_eq!(report["fts_rebuilt"][0]["content_rows"], 2);
+    assert_eq!(report["compaction_completed"], true);
+    assert_eq!(checks(&output.join(CACHE)), ["ok"]);
+    let db = Connection::open(output.join(CACHE)).unwrap();
+    assert_eq!(db.query_row(
+        "SELECT docid FROM synthetic_cache_fts WHERE synthetic_cache_fts MATCH 'beta'",
+        [], |r| r.get::<_,i64>(0)).unwrap(), 102);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(output.join("client.caches.db.partial").exists());
+    assert!(!output.join("client.caches.db.compact.partial").exists());
+}
+
+#[test]
+fn advanced_orphan_only_compaction_retains_original_and_intermediate() {
+    let (temp, source) = fixture();
+    let path = source.join(CACHE);
+    fs::remove_file(&path).unwrap();
+    let db=Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE cache_rows(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO cache_rows VALUES(99,'same');").unwrap();
+    drop(db);
+    append_orphan_page(&path);
+    let before=fs::read(&path).unwrap();
+    let output=temp.path().join("advanced");
+    let mut req=request(&source,&output);
+    req.advanced_repair=true;
+    let report=repair_cache(req,&Job::silent()).unwrap();
+    assert_eq!(report["status"],"candidate_needs_hydrus_validation","{report}");
+    assert_eq!(report["compaction_completed"],true);
+    assert_eq!(checks(&output.join(CACHE)),["ok"]);
+    assert_eq!(fs::read(&path).unwrap(),before);
+    assert!(output.join("client.caches.db.partial").exists());
+}
+
+
+#[test]
+fn advanced_compaction_cancel_never_promotes_intermediate_or_compact_file() {
+    let (temp, source) = fixture();
+    let path=source.join(CACHE);
+    fs::remove_file(&path).unwrap();
+    let db=Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE cache_rows(id INTEGER PRIMARY KEY); INSERT INTO cache_rows VALUES(42);").unwrap();
+    drop(db);
+    append_orphan_page(&path);
+    let before=fs::read(&path).unwrap();
+    let output=temp.path().join("cancel_compaction");
+    let mut req=request(&source,&output);
+    req.advanced_repair=true;
+    let flag=Arc::new(AtomicBool::new(false));
+    let cancelled=flag.clone();
+    let job=Job::new(flag,move|p|{
+        if p.status.as_deref()==Some("compacting") {
+            cancelled.store(true,Ordering::Relaxed);
+        }
+    });
+    assert!(repair_cache(req,&job).is_err());
+    assert!(!output.join(CACHE).exists());
+    assert!(output.join("client.caches.db.partial").exists());
+    assert_eq!(fs::read(&path).unwrap(),before);
 }
