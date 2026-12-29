@@ -121,6 +121,32 @@ class RecoveryTests(unittest.TestCase):
             p.call("resolve-check",self.source,"--offline-confirmed",key="PRAGMA integrity_check('file_maintenance_jobs'); DELETE FROM file_maintenance_jobs")
         self.assertEqual(before,digests(self.source))
 
+    def test_cache_repair_cli_repairs_corrupt_index_not_source(self):
+        cache=self.source/p.DBS[3]
+        create_db(cache, """CREATE TABLE file_maintenance_jobs(hash_id INTEGER PRIMARY KEY,job_type INTEGER);
+        INSERT INTO file_maintenance_jobs VALUES(1,9),(2,8),(3,7);
+        CREATE INDEX file_maintenance_jobs_job_type_index ON file_maintenance_jobs(hash_id);
+        PRAGMA writable_schema=ON;
+        UPDATE sqlite_schema SET sql='CREATE INDEX file_maintenance_jobs_job_type_index ON file_maintenance_jobs(job_type)'
+          WHERE name='file_maintenance_jobs_job_type_index';
+        PRAGMA writable_schema=OFF;""")
+        before=digests(self.source)
+        with contextlib.closing(sqlite3.connect(cache.resolve().as_uri()+"?mode=ro",uri=True)) as db:
+            self.assertNotEqual(db.execute("PRAGMA integrity_check").fetchall(),[("ok",)])
+        output=self.root/"isolated cache"
+        result=p.call("repair-cache",self.source,output,"--offline-confirmed")
+        self.assertEqual(result["status"],"candidate_needs_hydrus_validation")
+        self.assertTrue(result["copy_verified"])
+        self.assertTrue(result["reindex_completed"])
+        self.assertEqual(result["source_copy_sha256"],before[p.DBS[3]])
+        self.assertEqual(result["files"][p.DBS[3]]["integrity"],["ok"])
+        self.assertFalse(result["candidate_ready_for_hydrus"])
+        self.assertEqual(digests(self.source),before)
+        self.assertEqual({f.name for f in output.iterdir()},{p.DBS[3],"report.json"})
+        with contextlib.closing(sqlite3.connect(output/p.DBS[3])) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),[("ok",)])
+            self.assertEqual(db.execute("SELECT hash_id,job_type FROM file_maintenance_jobs ORDER BY hash_id").fetchall(),[(1,9),(2,8),(3,7)])
+
     def test_recover_intact_and_exports_no_ptr_or_credentials(self):
         before=digests(self.source); output=self.root/"recovered"
         result=p.recover(self.source,output,offline_confirmed=True)

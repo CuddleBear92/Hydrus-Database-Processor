@@ -1,4 +1,5 @@
 //! Hydrus copy-first recovery engine, independent of Tauri or any UI.
+mod cache_repair;
 mod read_coverage;
 mod targeted;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -20,6 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+pub use cache_repair::{repair_cache, CacheRepairRequest};
 pub use targeted::{
     diagnostic_source_link, inspect_targets, resolve_check_targets, ResolveRequest, TargetRequest,
 };

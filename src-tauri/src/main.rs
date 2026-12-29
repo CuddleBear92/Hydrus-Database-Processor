@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod report;
 use hydrus_portable::log::OperationLog;
-use hydrus_recovery::{InspectRequest, Job, RecoverRequest, Result as RecoveryResult};
+use hydrus_recovery::{
+    CacheRepairRequest, InspectRequest, Job, RecoverRequest, Result as RecoveryResult,
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -294,6 +296,16 @@ async fn inspect_targets(
     task(app, "Targeted inspection", detail, move |job| {
         hydrus_recovery::inspect_targets(request, &job)
     })
+    .await
+}
+#[tauri::command]
+async fn repair_cache(app: tauri::AppHandle, request: CacheRepairRequest) -> Result<Value, String> {
+    task(
+        app,
+        "Cache copy repair",
+        "Only client.caches.db; verified copy, REINDEX, full integrity check".into(),
+        move |job| hydrus_recovery::repair_cache(request, &job),
+    )
     .await
 }
 #[tauri::command]
@@ -628,6 +640,7 @@ fn main() {
             resolve_check_targets,
             inspect_targets,
             recover,
+            repair_cache,
             api_inspect,
             cancel,
             save_report,

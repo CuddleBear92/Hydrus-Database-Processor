@@ -1,6 +1,6 @@
 use hydrus_recovery::{
-    api_inventory, inspect, inspect_selected, inspect_targets, recover, resolve_check_targets,
-    InspectRequest, Job, RecoverRequest, ResolveRequest, Result, TargetRequest,
+    api_inventory, inspect, inspect_selected, inspect_targets, recover, repair_cache, resolve_check_targets,
+    CacheRepairRequest, InspectRequest, Job, RecoverRequest, ResolveRequest, Result, TargetRequest,
 };
 use std::{
     io::{self, BufRead, Read},
@@ -34,6 +34,7 @@ fn run() -> Result<serde_json::Value> {
             let targets=serde_json::from_str(&text)?;
             inspect_targets(TargetRequest{source:arg(1)?.into(),offline_confirmed:confirmed,targets},&job)
         },
+        Some("repair-cache")=>repair_cache(CacheRepairRequest{source:arg(1)?.into(),output:arg(2)?.into(),offline_confirmed:confirmed,advanced_repair:args.iter().any(|a|a=="--advanced-repair")},&job),
         Some("recover")=>{
             let tool=std::env::var_os("HYDRUS_SQLITE_TOOL").map(PathBuf::from).ok_or("Set HYDRUS_SQLITE_TOOL to the official SQLite recovery executable")?;
             recover(RecoverRequest{source:arg(1)?.into(),output:arg(2)?.into(),offline_confirmed:confirmed,export_metadata:!args.iter().any(|a|a=="--no-export"),allow_low_space:args.iter().any(|a|a=="--force-low-space")},&tool,&job)
@@ -44,7 +45,7 @@ fn run() -> Result<serde_json::Value> {
             let mut key=String::new();io::stdin().lock().read_line(&mut key)?;
             api_inventory(port,key.trim(),&job)
         },
-        _=>Err("Usage: inspect <source> --offline-confirmed [--full] [--workers N] [--parallel-tables --cache-mib N] [--database FILE (repeatable)] | resolve-check <source> --offline-confirmed (diagnostic via stdin) | inspect-targets <source> --offline-confirmed (JSON targets via stdin) | recover <source> <new-output> --offline-confirmed [--no-export] [--force-low-space] | api --key-stdin [--port 45869]".into()),
+        _=>Err("Usage: inspect <source> --offline-confirmed [--full] [--workers N] [--parallel-tables --cache-mib N] [--database FILE (repeatable)] | resolve-check <source> --offline-confirmed (diagnostic via stdin) | inspect-targets <source> --offline-confirmed (JSON targets via stdin) | repair-cache <source> <new-output> --offline-confirmed [--advanced-repair] | recover <source> <new-output> --offline-confirmed [--no-export] [--force-low-space] | api --key-stdin [--port 45869]".into()),
     }
 }
 fn main() {
